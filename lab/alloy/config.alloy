@@ -1,0 +1,17 @@
+local.file_match "shop" {
+  path_targets = [
+    { "__path__" = "/var/log/order/application.log", "service" = "order-service", "environment" = "lab" },
+    { "__path__" = "/var/log/payment/application.log", "service" = "payment-service", "environment" = "lab" },
+  ]
+}
+
+loki.source.file "shop" {
+  targets = local.file_match.shop.targets
+  forward_to = [loki.write.lab.receiver]
+}
+
+loki.write "lab" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

@@ -1,0 +1,77 @@
+name: opsirra-lab
+services:
+  database:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_DB: shop
+      POSTGRES_PASSWORD: ${LAB_PASSWORD:?set LAB_PASSWORD}
+      LAB_APP_PASSWORD: ${LAB_APP_PASSWORD:?set LAB_APP_PASSWORD}
+    networks: [storage]
+    volumes:
+      - lab-data:/var/lib/postgresql/data
+      - ./roles.sql:/docker-entrypoint-initdb.d/roles.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shop"]
+      interval: 3s
+      retries: 30
+  payment-service:
+    build: payment-service
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://database:5432/shop
+      SPRING_DATASOURCE_USERNAME: shop_app
+      SPRING_DATASOURCE_PASSWORD: ${LAB_APP_PASSWORD}
+      SPRING_SQL_INIT_MODE: never
+      LOG_PATH: /logs
+    depends_on:
+      database:
+        condition: service_healthy
+    networks: [storage, apps]
+    volumes: [payment-logs:/logs]
+  order-service:
+    build: order-service
+    environment:
+      PAYMENT_URL: http://payment-service:8080
+      LOG_PATH: /logs
+    networks: [apps]
+    ports: ["127.0.0.1:8081:8080"]
+    volumes: [order-logs:/logs]
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    networks: [apps, integration]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - metrics:/prometheus
+  loki:
+    image: grafana/loki:3.5.3
+    command: -config.file=/etc/loki/config.yaml
+    networks: [logging, integration]
+    volumes:
+      - ./loki/config.yaml:/etc/loki/config.yaml:ro
+      - logs:/loki
+  alloy:
+    image: grafana/alloy:v1.10.2
+    command: run --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy
+    networks: [logging]
+    depends_on: [payment-service, order-service, loki]
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - order-logs:/var/log/order:ro
+      - payment-logs:/var/log/payment:ro
+      - positions:/var/lib/alloy/data
+volumes:
+  lab-data:
+  payment-logs:
+  order-logs:
+  metrics:
+  logs:
+  positions:
+networks:
+  storage:
+    internal: true
+  apps:
+  logging:
+    internal: true
+  integration:
+    name: ${INTEGRATION_NETWORK:-opsirra-demo}
+    external: true

@@ -1,0 +1,42 @@
+name: opsirra-core
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: opsirra
+      POSTGRES_DB: opsirra
+      POSTGRES_PASSWORD: ${CORE_PASSWORD:?set CORE_PASSWORD}
+      CORE_APP_PASSWORD: ${CORE_APP_PASSWORD:?set CORE_APP_PASSWORD}
+      CORE_MIGRATION_PASSWORD: ${CORE_MIGRATION_PASSWORD:?set CORE_MIGRATION_PASSWORD}
+    volumes:
+      - core-data:/var/lib/postgresql/data
+      - ./roles.sql:/docker-entrypoint-initdb.d/roles.sql:ro
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "opsirra"]
+      interval: 3s
+      retries: 30
+  core:
+    build: ../backend
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/opsirra
+      SPRING_DATASOURCE_USERNAME: opsirra_app
+      SPRING_DATASOURCE_PASSWORD: ${CORE_APP_PASSWORD}
+      SPRING_FLYWAY_URL: jdbc:postgresql://db:5432/opsirra
+      SPRING_FLYWAY_USER: opsirra_migrate
+      SPRING_FLYWAY_PASSWORD: ${CORE_MIGRATION_PASSWORD}
+      BIND_ADDRESS: 0.0.0.0
+      DESTINATIONS: ${DESTINATIONS:-}
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [private, integration]
+volumes:
+  core-data:
+networks:
+  private:
+    internal: true
+  integration:
+    name: ${INTEGRATION_NETWORK:-opsirra-outbound}
+    external: true

@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+scrape_configs:
+  - job_name: shop
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: [order-service:8080]
+        labels: {service: order-service, environment: lab}
+      - targets: [payment-service:8080]
+        labels: {service: payment-service, environment: lab}
