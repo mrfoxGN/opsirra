@@ -1,5 +1,7 @@
 package com.opsirra.monitoring;
 
+import com.opsirra.ai.Agent;
+import com.opsirra.ai.StructuredModel;
 import com.opsirra.monitoring.Rule.*;
 import com.opsirra.incident.Incidents.*;
 import java.time.Instant;
@@ -26,7 +28,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest(properties = "opsirra.destinations=PROMETHEUS=http://metrics,LOKI=http://logs")
+@SpringBootTest(properties = {"opsirra.destinations=PROMETHEUS=http://metrics,LOKI=http://logs",
+        "opsirra.ai.enabled=true", "opsirra.ai.model=probe:1", "opsirra.ai.url=http://127.0.0.1:1"})
 @Testcontainers(disabledWithoutDocker = true)
 @RecordApplicationEvents
 @org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
@@ -77,7 +80,15 @@ class LifecycleTest {
         rules.apply(rule,mapping,at,Detector.classify(rule.config(),mapping,at,List.of(point)),30);
     }
 
-    @Test void lifecycle(@Autowired Hub hub, @Autowired TransactionTemplate tx) throws Exception {
+    record Synthetic(String summary) {}
+
+    @Test void lifecycle(@Autowired Hub hub, @Autowired TransactionTemplate tx,
+                         @Autowired StructuredModel model) throws Exception {
+        var context = new Agent.Context(UUID.randomUUID(), null, null, Instant.now().plusSeconds(5),
+                java.util.Set.of());
+        assertEquals(Agent.Status.UNAVAILABLE, model.generate(context, "Summarize", "Synthetic check",
+                Synthetic.class, output -> false).status());
+        mvc.perform(get("/actuator/health")).andExpect(status().isOk());
         var metrics = hub.add(new Source("metrics", Source.Type.PROMETHEUS, "http://metrics", null));
         var logs = hub.add(new Source("logs", Source.Type.LOKI, "http://logs", null));
         var rule = create("shop",metrics.getId(),logs.getId());

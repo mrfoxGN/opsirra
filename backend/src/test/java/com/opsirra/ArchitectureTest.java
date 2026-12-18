@@ -5,6 +5,8 @@ import org.springframework.modulith.core.ApplicationModules;
 
 class ArchitectureTest {
     @Test void boundaries() {
-        ApplicationModules.of(OpsirraApplication.class).verify();
+        var modules = ApplicationModules.of(OpsirraApplication.class);
+        modules.getModuleByName("ai").orElseThrow();
+        modules.verify();
     }
 }
