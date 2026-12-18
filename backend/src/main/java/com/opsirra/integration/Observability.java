@@ -35,6 +35,8 @@ public interface Observability {
         }
     }
 
+    enum Signal { UP, HTTP }
+    List<Sample> raw(UUID id, Selection selection, Signal signal, int seconds, Instant end);
     void verifyMapping(UUID metrics, UUID logs);
     Verification inspect(UUID metrics, Selection metricSelection, UUID logs, Selection logSelection);
     List<Sample> metrics(UUID id, Selection selection, String metric, Instant start, Instant end);

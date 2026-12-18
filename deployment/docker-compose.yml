@@ -28,6 +28,7 @@ services:
       SPRING_FLYWAY_URL: jdbc:postgresql://db:5432/opsirra
       SPRING_FLYWAY_USER: opsirra_migrate
       SPRING_FLYWAY_PASSWORD: ${CORE_MIGRATION_PASSWORD}
+      OPSIRRA_PERIOD: ${OPSIRRA_PERIOD:-30}
       BIND_ADDRESS: 0.0.0.0
       DESTINATIONS: ${DESTINATIONS:-}
     ports: ["127.0.0.1:8080:8080"]

@@ -1,6 +1,6 @@
-# Opsirra · Phase 01
+# Opsirra · Phase 02 (Core 0.2.0)
 
-Opsirra is a self-hosted Java platform for investigating service incidents. This phase registers external Prometheus and Loki sources, discovers targets and reads telemetry for explicitly mapped services. Detection and AI are outside this release.
+Opsirra is a self-hosted Java platform for monitoring services through existing Prometheus and Loki integrations. [Phase 02](docs/PHASE_02_MONITORING.md) adds opt-in background monitoring and persistent incident history. See the guide for rule defaults, API examples, upgrades and live acceptance.
 
 ## Layout and build
 

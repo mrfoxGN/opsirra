@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.List;
 
 public interface MetricsPort {
+    List<Sample> raw(Source source, Selection selection, Signal signal, int seconds, Instant end);
     List<String> labels(Source source);
     List<Candidate> targets(Source source);
     boolean matchesTarget(Source source, Selection selection);

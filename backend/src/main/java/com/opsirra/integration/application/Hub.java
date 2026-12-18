@@ -60,6 +60,13 @@ public class Hub implements Observability {
         return metrics.targets(requireType(id, PROMETHEUS));
     }
 
+    public List<Sample> raw(UUID id, Selection selection, Signal signal, int seconds, Instant end) {
+        if (seconds < 30 || seconds > 600) throw new IllegalArgumentException();
+        Source source = requireType(id, PROMETHEUS);
+        destinations.validate(source);
+        return metrics.raw(source, selection, signal, seconds, end);
+    }
+
     public void verifyMapping(UUID metricsId, UUID logsId) {
         requireType(metricsId, PROMETHEUS);
         requireType(logsId, LOKI);

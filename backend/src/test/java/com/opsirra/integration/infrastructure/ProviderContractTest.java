@@ -174,4 +174,22 @@ class ProviderContractTest {
         }
         server.verify();
     }
+
+    @Test void rawScrapesUseControlledRangeAndRequireCompleteTargets() {
+        var end = Instant.ofEpochSecond(60);
+        assertThrows(IllegalArgumentException.class, () -> hub.raw(metrics.getId(),prom,Signal.UP,601,end));
+        for (String instance : java.util.List.of("a","b")) {
+            reply("metrics", "/api/v1/query", "up{" + prom.selector() + "}[30s]", """
+                    {"resultType":"matrix","result":[{"metric":{"__name__":"up","app":"pay","env":"test",
+                      "job":"shop","instance":"a"},"values":[[58.123,"0"]]}]}
+                    """);
+            reply("metrics", "/api/v1/targets", "state=active", """
+                    {"activeTargets":[{"labels":{"app":"pay","env":"test","job":"shop","instance":"%s"}}]}
+                    """.formatted(instance));
+        }
+        assertEquals(58123,hub.raw(metrics.getId(),prom,Signal.UP,30,end).getFirst().time().toEpochMilli());
+        assertEquals(MISSING_TELEMETRY,assertThrows(UpstreamFailure.class,
+                () -> hub.raw(metrics.getId(),prom,Signal.UP,30,end)).reason());
+        server.verify();
+    }
 }

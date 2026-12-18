@@ -21,6 +21,35 @@ import static com.opsirra.integration.infrastructure.ExternalApi.*;
 
 @Component
 public class Prometheus implements MetricsPort {
+    public List<Sample> raw(Source source, Selection selection, Signal signal, int seconds, Instant end) {
+        String name = signal == Signal.UP ? "up" : "http_server_requests_seconds_count";
+        String expression = name + "{" + selection.selector() + "}[" + seconds + "s]";
+        var data = api.get(source, "/api/v1/query", Map.of("query", expression, "time", end.toString()));
+        require(data.path("result").size() <= 256);
+        for (var series : data.path("result"))
+            require(!series.path("values").isEmpty() && series.path("values").size() <= 610);
+        var samples = parse(data, source.getId(), selection, name, end.minusSeconds(seconds), end);
+        require(samples.size() <= 20000);
+        // A missing scrape for one of the selected targets cannot establish service health.
+        var expected = new java.util.HashSet<List<String>>();
+        for (var target : activeTargets(source)) {
+            var labels = target.path("labels");
+            require(labels.isObject());
+            if (selection.service().equals(labels.path(selection.serviceLabel()).textValue())
+                    && selection.environment().equals(labels.path(selection.environmentLabel()).textValue())) {
+                require(expected.add(List.of(text(labels.path("job")), text(labels.path("instance")))));
+            }
+        }
+        var observed = new java.util.HashSet<List<String>>();
+        for (var sample : samples) {
+            var labels = sample.labels();
+            require(labels.containsKey("job") && labels.containsKey("instance"));
+            observed.add(List.of(labels.get("job"), labels.get("instance")));
+        }
+        if (!observed.equals(expected)) throw new UpstreamFailure(UpstreamFailure.Reason.MISSING_TELEMETRY);
+        return samples;
+    }
+
 
     private final ExternalApi api;
 

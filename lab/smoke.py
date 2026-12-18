@@ -26,7 +26,7 @@ def await_result(label, probe):
                 print("PASS", label, flush=True)
                 return result
             last = "condition unmet"
-        except (URLError, TimeoutError) as error:
+        except (URLError, TimeoutError, ConnectionError) as error:
             last = str(error)
         time.sleep(3)
     raise RuntimeError(f"{label} timed out ({last})")

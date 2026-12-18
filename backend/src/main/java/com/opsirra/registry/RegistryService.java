@@ -8,7 +8,7 @@ import java.util.UUID;
 import org.springframework.stereotype.Service;
 
 @Service
-class RegistryService {
+public class RegistryService {
     private final MappingRepository repository;
     private final Observability hub;
 
@@ -29,7 +29,7 @@ class RegistryService {
     }
 
     List<Mapping> list() { return repository.list(); }
-    Mapping get(UUID id) { return repository.get(id); }
+    public Mapping get(UUID id) { return repository.get(id); }
 
     List<Sample> metrics(UUID id, String metric, Instant start, Instant end) {
         Mapping mapping = get(id);
