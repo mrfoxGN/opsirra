@@ -1,5 +1,6 @@
 package com.opsirra.database.internal.postgresql;
 
+import com.opsirra.database.internal.Secrets;
 import com.opsirra.database.internal.DiagnosticsPort.Failure;
 import java.io.IOException;
 import java.nio.file.*;

@@ -1,4 +1,4 @@
-package com.opsirra.database.internal.postgresql;
+package com.opsirra.database.internal;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -8,9 +8,13 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.attribute.PosixFilePermission.*;
 
 /** The mount and its parent are operator-owned and read-only to Core. */
-record Secrets(Path root) {
-    Path file(String ref) throws IOException {
-        if (!PostgresProfiles.reference(ref) || !root.toRealPath().equals(root))
+public record Secrets(Path root) {
+    public static boolean reference(String ref) {
+        return ref != null && ref.matches("[A-Z][A-Z0-9_]{0,63}");
+    }
+
+    public Path file(String ref) throws IOException {
+        if (!reference(ref) || !root.toRealPath().equals(root))
             throw new IOException("Invalid secret directory or reference");
         Path path = root.resolve(ref);
         var attributes = Files.readAttributes(path, PosixFileAttributes.class, NOFOLLOW_LINKS);
@@ -21,7 +25,7 @@ record Secrets(Path root) {
         return path;
     }
 
-    String password(String ref) throws IOException {
+    public String password(String ref) throws IOException {
         try (var stream = Files.newInputStream(file(ref), NOFOLLOW_LINKS)) {
             byte[] bytes = stream.readNBytes(1025);
             try {

@@ -97,7 +97,7 @@ class LifecycleTest {
 
     private void checkBindings(UUID first, UUID second) {
         var provider = new ProviderId("key-value");
-        assertEquals(2, diagnostics.providers().size());
+        assertEquals(3, diagnostics.providers().size());
         assertThrows(IllegalArgumentException.class, () -> catalog.register(
                 new Registration("missing","lab",new ProviderId("postgresql"),"cache-0")));
         var remote = catalog.register(new Registration("remote","prod",provider,"remote"));

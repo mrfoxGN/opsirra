@@ -1,5 +1,6 @@
 package com.opsirra.database.internal.postgresql;
 
+import com.opsirra.database.internal.*;
 import com.opsirra.database.internal.Budget;
 import com.opsirra.database.internal.DiagnosticsPort.Failure;
 import java.io.IOException;
@@ -13,21 +14,7 @@ import static com.opsirra.database.DatabaseDiagnostics.Status.*;
 record PostgresConnections(Secrets secrets, List<String> internalUrls) {
     void checkDestination(PostgresProfiles.Profile profile) {
         if (!profile.valid() || internalUrls.isEmpty()) throw invalid();
-        for (String url : internalUrls) {
-            if (!url.startsWith("jdbc:postgresql://")) throw invalid();
-            try {
-                URI uri = URI.create(url.substring(5));
-                if (uri.getHost() == null || uri.getUserInfo() != null ||
-                        uri.getPath() == null || uri.getPath().length() < 2 ||
-                        uri.getPath().equals("/" + profile.database())) throw invalid();
-                if (profile.port() == (uri.getPort() < 0 ? 5432 : uri.getPort())) {
-                    for (var address : InetAddress.getAllByName(uri.getHost()))
-                        if (address.getHostAddress().equals(profile.address())) throw invalid();
-                }
-            } catch (UnknownHostException | IllegalArgumentException rejected) {
-                throw invalid();
-            }
-        }
+        DiagnosticDestination.check(internalUrls, profile.address(), profile.port(), profile.database());
     }
 
     private static Failure invalid() { return new Failure(INVALID_CONFIGURATION, Reason.PROFILE); }
