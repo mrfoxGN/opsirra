@@ -93,10 +93,35 @@ class ExecutionTest {
             var body = JSON.readTree(request.get());
             assertEquals("probe:1", body.path("model").asText());
             assertTrue(body.at("/messages/1/content").asText().contains("evil"));
+            assertEquals("system", body.at("/messages/0/role").asText());
+            assertEquals("user", body.at("/messages/1/role").asText());
             assertTrue(body.at("/format/properties/signalType").isObject());
+            assertEquals("array", body.at("/format/properties/evidenceIds/type").asText());
+            assertEquals(4096, body.at("/options/num_ctx").asInt());
             assertEquals(256, body.at("/options/num_predict").asInt());
             assertFalse(body.path("stream").asBoolean(true));
             assertTrue(body.path("tools").isEmpty());
+            assertEquals(1, calls.get());
+        }
+    }
+
+    @Test void malformedAssistantContent() throws Exception {
+        response = JSON.writeValueAsString(Map.of("model", "probe:1", "done", true,
+                "message", Map.of("role", "assistant", "content", GOOD + "{}")));
+        try (var service = new AiConfiguration().execution(settings(5000))) {
+            var result = new FoundationProbe(service).run();
+            assertEquals(INVALID_OUTPUT, result.status());
+            assertNull(result.value());
+            assertEquals(1, calls.get());
+        }
+    }
+
+    @Test void truncatedProviderEnvelope() throws Exception {
+        response = "{";
+        try (var service = new AiConfiguration().execution(settings(5000))) {
+            var result = new FoundationProbe(service).run();
+            assertEquals(UNAVAILABLE, result.status());
+            assertNull(result.value());
             assertEquals(1, calls.get());
         }
     }

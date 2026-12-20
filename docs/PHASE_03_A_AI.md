@@ -65,55 +65,113 @@ INVALID_OUTPUT and INTERNAL_ERROR without changing incident state.
 
 ## Acceptance from the repository root
 
-Use only the existing isolated demo with its configured credentials and
-volumes. The interruption run briefly stops Core, Prometheus and order service.
+Run on the host with Java 21, Docker access, the existing demo stacks and
+a populated Maven cache. Keep AI settings scoped to the live probe so the
+normal tests use their own providers. The interruption run briefly stops
+Core, Prometheus and the order service. It generates lab incidents.
 
 ```bash
-(cd backend && ./mvnw dependency:tree && ./mvnw clean verify)
+(
+set -e
+df -h / .
+ss -lnt | grep 11434
+curl -fsS http://127.0.0.1:11434/api/tags
+for project in backend lab/order-service lab/payment-service; do
+  ./backend/mvnw -o -f "$project" verify
+done
+(
+  cd backend
+  export OPSIRRA_AI_ENABLED=true OPSIRRA_AI_MODEL=qwen2.5:0.5b
+  export OPSIRRA_AI_DEADLINEMS=60000
+  for i in 1 2 3 4 5; do
+    ./mvnw -o -Dtest=LiveProbeIT test
+  done
+  ollama ps
+)
 for stack in lab deployment; do
-  docker compose --env-file "$stack/.env" -f "$stack/docker-compose.yml" config -q &&
-  docker compose --env-file "$stack/.env" -f "$stack/docker-compose.yml" up -d --build
+  docker compose --env-file "$stack/.env" -f "$stack/docker-compose.yml" config -q
 done
 python3 lab/smoke.py
 python3 lab/monitoring-smoke.py --interrupt
+curl -fsS http://127.0.0.1:8080/actuator/health
+docker ps --format '{{.Names}} {{.Status}}'
+docker network inspect opsirra-demo --format '{{range .Containers}}{{println .Name}}{{end}}'
+docker volume ls -q | grep opsirra
+df -h / .
+)
 ```
 
-After operator approval and [local runtime installation](https://docs.ollama.com/linux),
-start a dedicated foreground server in another terminal. Use Ctrl-C there
-to stop only Ollama. Keep the port private.
+## Docker connectivity
+
+On this Linux system the existing systemd service listens only on host
+127.0.0.1. The following negative control returned connection refused.
 
 ```bash
-OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 CUDA_VISIBLE_DEVICES=-1 ollama serve
+docker exec opsirra-core-core-1 bash -c 'echo > /dev/tcp/127.0.0.1/11434'
 ```
 
-Inspect existing models first. The single candidate
-[qwen2.5:0.5b](https://ollama.com/library/qwen2.5:0.5b) is a 398 MB
-quantized model. CPU inference avoids GPU setup. Runtime, context cache and
-parallel calls need additional memory. Keep at least 5 GB disk free.
-Only pull if absent and approved.
+A host gateway alias alone cannot reach a host loopback listener and the
+adapter rejects non-loopback URLs. Keep Compose AI disabled and run the
+acceptance JVM alongside Ollama on the host. If container inference becomes
+a requirement, it needs a separately reviewed private path, for example
+a relay on Core's loopback connected to a host Unix socket. No relay,
+published Ollama port or host networking was added. The deployed Core JAR
+contained Spring AI 1.1.8 and all 12 AI class files matched the host build
+byte for byte.
 
-```bash
-ollama list
-ollama pull qwen2.5:0.5b
-(cd backend && OPSIRRA_AI_ENABLED=true OPSIRRA_AI_MODEL=qwen2.5:0.5b \
-  OPSIRRA_AI_DEADLINEMS=60000 ./mvnw -Dtest=LiveProbeIT test)
-```
+## Validation on 2026-12-20
 
-The opt-in test requires HEALTHY for the fixed demo check, validates the
-evidence ID and returned model identity, and reports elapsed time.
+Base commit `7ab7ad0`, Java 21, Ollama 0.40.25, qwen2.5:0.5b
+(`a8b0c5157701`, Q4_K_M). The tags API reported the installed model.
+During live validation `ollama ps` showed 100% GPU and 4096 context.
 
-## Validation on 2026-12-18
+The original free-text probe returned INVALID_OUTPUT in 463 ms. A diagnostic
+repeat through LocalChat found parseable JSON with three fields, a 109-character
+summary and one ID. The ID did not match demo and the classification was
+not HEALTHY. The validator correctly rejected that result. The test now
+supplies a JSON evidence array and a check message, with explicit rules for
+passed, failed and inconclusive checks. The expected classification is absent
+from the sample. Production code and validation predicates are unchanged.
 
-Java 21 clean verify passed 47 tests with zero failures, errors or skips.
-Fake answers exercised strict validation and concurrency. Loopback HTTP
-tests verified schema, model selection, transport timeout, response size,
-identity and one attempt on 503. The full Core lifecycle test exercised a
-refused AI connection before checking health, incident state and events.
-Both Compose configurations and builds passed. Both smoke scripts passed
-with AI disabled, including restart, Prometheus interruption and order
-outage recovery. All eight containers were running afterward and seven
-Opsirra volumes remained. Core reported UP.
+The revised probe passed in 339 ms and five separate Maven repeats passed
+in 338, 374, 339, 326 and 326 ms. These are Execution elapsed times including
+schema generation, chat and parsing. They are separate from the operator's
+126 ms direct runtime measurement. Each acceptance requires matching provider
+model, HEALTHY, a nonblank summary of at most 120 characters and exactly
+the authorized demo ID. This narrow fixture demonstrates prompt sensitivity.
+It establishes no accuracy guarantee for arbitrary evidence or other classes.
 
-Live inference is pending operator approval for the runtime and model.
-No installed Ollama or running local provider was found. The HTTP tests
-do not prove model quality or native schema compliance in real inference.
+Backend verify passed 49 tests with zero failures, errors or skips including
+Modulith verification, persistence, upgrade and incident lifecycle. Both lab
+builds passed and reported no tests. LiveProbeIT is selected separately.
+The following faults used deterministic local fixtures, leaving Ollama up.
+
+| Fixture | Observed result |
+|---|---|
+| Expired deadline, interrupted worker, delayed HTTP | TIMEOUT, cancellation and HTTP timeout verified |
+| Occupied worker | BUSY without queuing |
+| HTTP 503 or refused connection | UNAVAILABLE, one attempt on 503, lifecycle still functional |
+| Truncated HTTP JSON envelope | UNAVAILABLE, no value |
+| Trailing JSON inside assistant content | INVALID_OUTPUT, no value |
+| Wrong model, invalid fields or unauthorized ID | INVALID_OUTPUT |
+| Oversized input, answer or HTTP envelope | INPUT_TOO_LARGE or OUTPUT_TOO_LARGE |
+
+Both Compose configurations passed validation. Phase 01 smoke verified both
+service mappings, both telemetry providers, normal, slow and error traffic,
+historical availability, error counters and failure logs. Flyway versions
+1–4 succeeded. Both Core roles and shop_app were non-superusers and shop_app
+had receipt sequence usage.
+
+Phase 02 monitoring smoke exited 0 with interruptions. It confirmed transient
+tolerance, sustained failure, incident updates, resolution, recurrence and
+persistence across Core restart. Prometheus loss produced UNKNOWN without a
+false availability incident. Provider recovery, second resolution, order
+outage detection, recovery and the final Phase 01 smoke all passed.
+
+Core finished UP with eight running containers, seven Opsirra volumes and
+only Core, Prometheus and Loki on opsirra-demo. Ollama still listened only
+on 127.0.0.1. Internal and external free space measured 18 GB and 195 GB.
+
+**Decision: READY for Phase 03-B** under the host-only acceptance scope.
+The deployed service remains AI-disabled. No container inference or
+production model quality claim is implied.

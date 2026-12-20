@@ -12,6 +12,7 @@ class LiveProbeIT {
             System.out.printf("Local probe %s in %d ms%n", result.status(), result.elapsedMillis());
             assertEquals(SUCCESS, result.status());
             assertEquals(System.getenv("OPSIRRA_AI_MODEL"), result.model());
+            assertEquals(java.util.List.of("demo"), result.value().evidenceIds());
             assertEquals(FoundationProbe.Kind.HEALTHY, result.value().signalType());
         });
     }
