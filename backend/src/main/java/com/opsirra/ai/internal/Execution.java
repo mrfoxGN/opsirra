@@ -84,8 +84,9 @@ final class Execution implements StructuredModel, AutoCloseable {
         } catch (ExecutionException e) {
             Status status = INTERNAL_ERROR;
             for (Throwable t = e.getCause(); t != null; t = t.getCause()) {
+                if (t instanceof LocalChat.Busy) return result(BUSY, null, start);
                 if (t instanceof LocalChat.Oversize) return result(OUTPUT_TOO_LARGE, null, start);
-                if (t instanceof HttpTimeoutException || t instanceof java.net.SocketTimeoutException)
+                if (t instanceof TimeoutException || t instanceof HttpTimeoutException || t instanceof java.net.SocketTimeoutException)
                     return result(TIMEOUT, null, start);
                 if (t instanceof IOException || t instanceof RestClientException) status = UNAVAILABLE;
             }

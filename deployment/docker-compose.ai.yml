@@ -1,0 +1,17 @@
+services:
+  core:
+    group_add:
+      - "${OPSIRRA_AI_GID:?set the host opsirra-ai group ID}"
+    environment:
+      OPSIRRA_AI_ENABLED: "${OPSIRRA_AI_ENABLED:-false}"
+      OPSIRRA_AI_PROBE: "${OPSIRRA_AI_PROBE:-false}"
+      OPSIRRA_AI_TRANSPORT: unix
+      OPSIRRA_AI_PROVIDER: ollama
+      OPSIRRA_AI_MODEL: qwen2.5:0.5b
+    volumes:
+      - type: bind
+        source: /run/opsirra-ai
+        target: /run/opsirra-ai
+        read_only: true
+        bind:
+          create_host_path: false

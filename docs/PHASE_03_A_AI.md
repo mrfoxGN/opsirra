@@ -18,14 +18,14 @@ resolve those IDs against caller permissions and verified service mappings
 before passing bounded extracts to generate. Treat repository, database and
 log text as hostile data. Never turn model text into a query, command, URL,
 identity, authorization decision or verified finding. No tools are registered.
-No listener, API, persistence, migration or scheduler uses AI.
+Monitoring, API handlers, persistence, migrations and schedulers remain independent of AI.
 
 Spring AI handles chat serialization and provider decoding. BeanOutputConverter
 generates the native [Ollama JSON schema](https://docs.ollama.com/capabilities/structured-outputs)
 sent in format. A dedicated strict Jackson reader binds the entire answer
 to the requested record, rejecting extra fields, duplicates, trailing content,
 missing/null constructor arguments and numeric enums. Agents must check
-semantic bounds including numeric ranges and evidence membership. The test-only
+semantic bounds including numeric ranges and evidence membership. The opt-in
 FOUNDATION_PROBE requires HEALTHY, ERROR or UNKNOWN, a nonblank summary of
 at most 120 characters and exactly one authorized ID. Native constraints
 cannot establish truth. No prompt, answer or token estimates enter logs or
@@ -35,7 +35,7 @@ metrics. Do not enable wire logging or send customer data.
 
 Use Spring environment binding in the host JVM. The default Compose stack
 does not forward AI settings. Container loopback belongs to that container.
-Keep this development probe on the host and leave the existing networks alone.
+For optional Unix transport and the synthetic ready listener see the [Phase 03-A.1 runbook](PHASE_03_A_1_DOCKER_OLLAMA.md).
 
 | Environment variable | Default | Allowed |
 |---|---|---|

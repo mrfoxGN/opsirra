@@ -1,0 +1,46 @@
+--- LocalChat.java
++++ LocalChat.java
+@@ -1,8 +1,7 @@
+ package com.opsirra.ai.internal;
+ 
+ import java.io.*;
+-import java.net.http.HttpClient;
+-import java.time.Duration;
++import org.eclipse.jetty.client.HttpClient;
+ import java.util.List;
+ import java.util.Map;
+ import org.springframework.ai.chat.messages.*;
+@@ -22,9 +21,8 @@
+ 
+     LocalChat(AiConfiguration.Settings settings) {
+         model = settings.model();
+-        http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(settings.connectMs()))
+-                .version(HttpClient.Version.HTTP_1_1).build();
+-        var factory = new JdkClientHttpRequestFactory(http);
++        http = SocketProbe.client();
++        var factory = new JettyClientHttpRequestFactory(http);
+         factory.setReadTimeout(settings.deadlineMs());
+         var rest = RestClient.builder().requestFactory(factory).requestInterceptor((request, body, chain) -> {
+             try (var response = chain.execute(request, body)) {
+@@ -32,6 +30,12 @@
+                 byte[] bytes = response.getBody().readNBytes(65537);
+                 if (bytes.length > 65536) throw new Oversize();
+                 return new Buffered(response.getHeaders(), bytes);
++            } catch (IOException | RuntimeException ex) {
++                var pending = SocketProbe.pending.get();
++                if (pending != null) pending.abort(ex);
++                throw ex;
++            } finally {
++                SocketProbe.pending.remove();
+             }
+         });
+         var api = OllamaApi.builder().baseUrl(settings.url()).restClientBuilder(rest).build();
+@@ -51,7 +55,7 @@
+         return result.getResult().getOutput().getText();
+     }
+ 
+-    public void close() { http.shutdownNow(); }
++    public void close() throws Exception { http.stop(); }
+ 
+     static final class Oversize extends IOException {}
+ 

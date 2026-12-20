@@ -1,10 +1,10 @@
-# Opsirra · Phase 03-A (Core 0.2.0)
+# Opsirra · Phase 03-A.1 (Core 0.2.0)
 
 Opsirra is a self-hosted Java platform for monitoring services through existing Prometheus and Loki integrations. [Phase 02](docs/PHASE_02_MONITORING.md) adds opt-in background monitoring and persistent incident history. See the guide for rule defaults, API examples, upgrades and live acceptance.
 
-[Phase 03-A](docs/PHASE_03_A_AI.md) adds optional typed local inference. AI defaults to off. The synthetic probe runs only in an explicitly selected test. Monitoring and incidents remain deterministic.
+[Phase 03-A](docs/PHASE_03_A_AI.md) adds optional typed local inference. AI defaults to off. The synthetic probe requires explicit opt-in. Monitoring and incidents remain deterministic.
 
-**Validation** — All 47 automated tests passed, along with the integration and monitoring regression tests. Real Ollama inference remains pending.
+**Deployment validation** — The [acceptance audit](docs/audit/PHASE_03_A_1_ACCEPTANCE.md) records deployed GPU inference, outage tests and live monitoring regression. The [operator runbook](docs/PHASE_03_A_1_DOCKER_OLLAMA.md) covers installation, startup, SSD recovery and rollback. The Ubuntu demo retains Unix inference with the startup probe off. Use both Compose files when recreating its Core container.
 
 ## Layout and build
 

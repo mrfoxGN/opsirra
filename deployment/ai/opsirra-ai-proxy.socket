@@ -1,0 +1,14 @@
+[Unit]
+Description=OPSIRRA private inference socket
+
+[Socket]
+ListenStream=/run/opsirra-ai/ollama.sock
+SocketUser=root
+SocketGroup=opsirra-ai
+SocketMode=0660
+DirectoryMode=0711
+Backlog=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

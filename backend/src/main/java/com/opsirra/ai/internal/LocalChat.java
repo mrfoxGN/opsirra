@@ -3,6 +3,7 @@ package com.opsirra.ai.internal;
 import java.io.*;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import org.springframework.ai.chat.messages.*;
@@ -16,18 +17,42 @@ import org.springframework.retry.support.RetryTemplate;
 import org.springframework.web.client.RestClient;
 
 final class LocalChat implements Execution.Chat, AutoCloseable {
-    private final HttpClient http;
+    private final AutoCloseable transport;
     private final ChatModel chat;
     private final String model;
 
     LocalChat(AiConfiguration.Settings settings) {
+        this(settings, Path.of("/run/opsirra-ai/ollama.sock"));
+    }
+
+    LocalChat(AiConfiguration.Settings settings, Path socket) {
         model = settings.model();
-        http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(settings.connectMs()))
-                .version(HttpClient.Version.HTTP_1_1).build();
-        var factory = new JdkClientHttpRequestFactory(http);
-        factory.setReadTimeout(settings.deadlineMs());
-        var rest = RestClient.builder().requestFactory(factory).requestInterceptor((request, body, chain) -> {
+        ClientHttpRequestFactory factory;
+        var rest = RestClient.builder();
+        if ("unix".equals(settings.transport())) {
+            var jetty = new UnixClient(socket, settings);
+            var unix = new JettyClientHttpRequestFactory(jetty);
+            unix.setReadTimeout(settings.deadlineMs());
+            factory = unix;
+            transport = jetty::stop;
+            rest.requestInterceptor(jetty::execute);
+        } else {
+            var http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(settings.connectMs()))
+                    .version(HttpClient.Version.HTTP_1_1).build();
+            var jdk = new JdkClientHttpRequestFactory(http);
+            jdk.setReadTimeout(settings.deadlineMs());
+            factory = jdk;
+            transport = http::shutdownNow;
+        }
+        rest.requestFactory(factory).requestInterceptor((request, body, chain) -> {
             try (var response = chain.execute(request, body)) {
+                if ("unix".equals(settings.transport())) {
+                    switch (response.getStatusCode().value()) {
+                        case 429 -> throw new Busy();
+                        case 504 -> throw new java.net.http.HttpTimeoutException("Proxy deadline");
+                        case 413 -> throw new Oversize();
+                    }
+                }
                 if (!response.getStatusCode().is2xxSuccessful()) throw new IOException("Provider unavailable");
                 byte[] bytes = response.getBody().readNBytes(65537);
                 if (bytes.length > 65536) throw new Oversize();
@@ -51,7 +76,9 @@ final class LocalChat implements Execution.Chat, AutoCloseable {
         return result.getResult().getOutput().getText();
     }
 
-    public void close() { http.shutdownNow(); }
+    public void close() throws Exception { transport.close(); }
+
+    static final class Busy extends IOException {}
 
     static final class Oversize extends IOException {}
 

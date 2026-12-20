@@ -1,0 +1,34 @@
+[Unit]
+Description=OPSIRRA restricted Ollama proxy
+Requires=opsirra-ai-proxy.socket
+After=opsirra-ai-proxy.socket
+
+[Service]
+ExecStart=/usr/bin/python3 -ESB /opt/opsirra-ai/proxy.py
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+SocketBindDeny=any
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/media -/mnt -/run/docker.sock
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+TasksMax=8
+LimitNOFILE=64
+MemoryMax=128M
+CPUQuota=50%
+TimeoutStopSec=8
+Restart=on-failure
+RestartSec=2

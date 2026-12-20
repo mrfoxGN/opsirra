@@ -47,19 +47,53 @@ class ExecutionTest {
 
     AiConfiguration.Settings settings(int deadline) {
         return new AiConfiguration.Settings(true, "ollama", "probe:1", url, 100, deadline,
-                4096, 2048, 1, 0);
+                4096, 2048, 1, 0, "http");
     }
 
     @Test void optionalStartup() {
         var runner = new ApplicationContextRunner().withUserConfiguration(AiConfiguration.class)
                 .withPropertyValues("opsirra.ai.url=" + url, "opsirra.ai.enabled=false","opsirra.ai.model=probe:1");
         runner.run(c -> assertEquals(AI_DISABLED, new FoundationProbe(c.getBean(Execution.class)).run().status()));
-        for (String invalid : List.of("provider=x", "model=", "url=http://example.org", "concurrency=0",
+        for (String invalid : List.of("transport=x", "transport=unix", "provider=x", "model=", "url=http://example.org", "concurrency=0",
                 "connect-ms=0", "deadline-ms=99999", "retries=1", "output-chars=99999")) {
             runner.withPropertyValues("opsirra.ai.enabled=true", "opsirra.ai." + invalid)
                     .run(c -> assertEquals(MISCONFIGURED, new FoundationProbe(c.getBean(Execution.class)).run().status()));
         }
         assertEquals(0, calls.get());
+    }
+
+    @Test void socketPolicyAndOptInProbe() {
+        var runner = new ApplicationContextRunner().withUserConfiguration(AiConfiguration.class)
+                .withPropertyValues("opsirra.ai.transport=unix", "opsirra.ai.model=qwen2.5:0.5b");
+        runner.withPropertyValues("opsirra.ai.probe=true").run(c -> {
+            assertFalse(c.containsBean("startupProbe"));
+            assertEquals(AI_DISABLED, new FoundationProbe(c.getBean(Execution.class)).run().status());
+        });
+        var enabled = runner.withPropertyValues("opsirra.ai.enabled=true");
+        enabled.run(c -> {
+            assertFalse(c.containsBean("startupProbe"));
+            assertTrue(c.getBean(AiConfiguration.Settings.class).valid());
+        });
+        enabled.withPropertyValues("opsirra.ai.probe=true").run(c -> assertTrue(c.containsBean("startupProbe")));
+        for (String invalid : List.of("url=http://127.0.0.1:8888", "model=other:1", "transport=auto")) {
+            enabled.withPropertyValues("opsirra.ai." + invalid).run(c ->
+                    assertEquals(MISCONFIGURED, new FoundationProbe(c.getBean(Execution.class)).run().status()));
+        }
+    }
+
+    @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
+    @Test void probeRunsOnlyOnReady(org.springframework.boot.test.system.CapturedOutput output) {
+        new ApplicationContextRunner().withUserConfiguration(AiConfiguration.class)
+                .withPropertyValues("opsirra.ai.enabled=true", "opsirra.ai.probe=true",
+                        "opsirra.ai.model=probe:1", "opsirra.ai.url=" + url).run(c -> {
+                    assertEquals(0, calls.get());
+                    c.publishEvent(new org.springframework.boot.context.event.ApplicationReadyEvent(
+                            new org.springframework.boot.SpringApplication(AiConfiguration.class),
+                            new String[0], c, java.time.Duration.ZERO));
+                    org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                            .until(() -> output.toString().contains("FOUNDATION_PROBE passed=true status=SUCCESS"));
+                    assertEquals(1, calls.get());
+                });
     }
 
     @Test void strictRecords() throws Exception {
@@ -164,7 +198,7 @@ class ExecutionTest {
         }
     }
 
-    @Test void transportTimeoutWithoutExecutor() {
+    @Test void transportTimeoutWithoutExecutor() throws Exception {
         delay = 800;
         try (var chat = new LocalChat(settings(200))) {
             Throwable cause = assertThrows(RuntimeException.class, () -> chat.call("a","b",Map.of()));
@@ -177,9 +211,17 @@ class ExecutionTest {
     @Test void saturationAndCancellation() throws Exception {
         var started = new CountDownLatch(1);
         var interrupted = new CountDownLatch(1);
+        var cleanup = new CountDownLatch(1);
         try (var service = new Execution(settings(800), (i,e,s) -> {
+            if (started.getCount() == 0) return GOOD;
             started.countDown();
-            try { Thread.sleep(5000); } catch (InterruptedException ex) { interrupted.countDown(); }
+            try {
+                Thread.sleep(5000);
+            } catch (InterruptedException ex) {
+                interrupted.countDown();
+                try { cleanup.await(2, TimeUnit.SECONDS); }
+                catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            }
             return GOOD;
         })) {
             var probe = new FoundationProbe(service);
@@ -188,6 +230,10 @@ class ExecutionTest {
             assertEquals(BUSY, probe.run().status());
             assertEquals(TIMEOUT, first.get(2, TimeUnit.SECONDS).status());
             assertTrue(interrupted.await(1, TimeUnit.SECONDS));
+            assertEquals(BUSY, probe.run().status());
+            cleanup.countDown();
+            org.awaitility.Awaitility.await().atMost(2, TimeUnit.SECONDS)
+                    .until(() -> probe.run().status() == SUCCESS);
         }
     }
 }
