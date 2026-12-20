@@ -60,6 +60,17 @@ final class DatabaseHub implements DatabaseCatalog, DatabaseDiagnostics {
     }
 
     private Result run(DatabaseExecution.Call call, Set<Capability> requested, Instant deadline) {
+        return run(call, requested, deadline, null);
+    }
+
+    Result probe(DatabaseProbe.Fixture fixture) {
+        var call = new DatabaseExecution.Call(UUID.randomUUID(), UUID.randomUUID(), null,
+                fixture.id, Instant.now(), System.nanoTime());
+        return run(call, DatabaseProbe.CHECKS, null, fixture);
+    }
+
+    private Result run(DatabaseExecution.Call call, Set<Capability> requested, Instant deadline,
+                       DatabaseProbe.Fixture fixture) {
         if (!enabled) return call.failure(DISABLED, Reason.NONE);
         return execution.run(call, deadline, budget -> {
             // One metadata read, on an independent worker. No Core transaction spans external I/O.
@@ -67,6 +78,8 @@ final class DatabaseHub implements DatabaseCatalog, DatabaseDiagnostics {
             if (entry == null) return call.failure(PERMISSION_DENIED, Reason.UNBOUND);
             var target = entry.target();
             if (!target.enabled()) return call.failure(DISABLED, Reason.NONE);
+            if (fixture != null && !fixture.matches(entry))
+                return call.failure(INVALID_CONFIGURATION, Reason.PROFILE);
             var port = providers.find(target.provider());
             if (port == null || !port.approves(entry.profile(), target.environment()))
                 return call.failure(INVALID_CONFIGURATION, Reason.PROFILE);

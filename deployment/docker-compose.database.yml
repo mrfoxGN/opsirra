@@ -1,0 +1,77 @@
+services:
+  core:
+    image: opsirra-core:database-b6
+    pull_policy: never
+    networks:
+      pg_probe: {ipv4_address: 10.237.86.2}
+      my_probe: {ipv4_address: 10.237.86.10}
+    volumes:
+      - type: bind
+        source: /etc/opsirra/database-probe/core
+        target: /run/secrets/opsirra-db
+        read_only: true
+        bind: {create_host_path: false}
+    environment:
+      OPSIRRA_DATABASE_ENABLED: "${OPSIRRA_DATABASE_ENABLED:-false}"
+      OPSIRRA_DATABASE_PROBE: "${OPSIRRA_DATABASE_PROBE:-false}"
+      OPSIRRA_DATABASE_POSTGRESQL_PROFILES_PROBEPG_ENVIRONMENT: lab
+      OPSIRRA_DATABASE_POSTGRESQL_PROFILES_PROBEPG_ADDRESS: 10.237.86.3
+      OPSIRRA_DATABASE_POSTGRESQL_PROFILES_PROBEPG_PORT: "5432"
+      OPSIRRA_DATABASE_POSTGRESQL_PROFILES_PROBEPG_DATABASE: diagnostics
+      OPSIRRA_DATABASE_POSTGRESQL_PROFILES_PROBEPG_USER: opsirra_diag
+      OPSIRRA_DATABASE_POSTGRESQL_PROFILES_PROBEPG_CREDENTIALREF: PG_PASSWORD
+      OPSIRRA_DATABASE_POSTGRESQL_PROFILES_PROBEPG_CAREF: PG_CA
+      OPSIRRA_DATABASE_MYSQL_PROFILES_PROBEMY_ENVIRONMENT: lab
+      OPSIRRA_DATABASE_MYSQL_PROFILES_PROBEMY_ADDRESS: 10.237.86.11
+      OPSIRRA_DATABASE_MYSQL_PROFILES_PROBEMY_PORT: "3306"
+      OPSIRRA_DATABASE_MYSQL_PROFILES_PROBEMY_USER: opsirra_diag
+      OPSIRRA_DATABASE_MYSQL_PROFILES_PROBEMY_CREDENTIALREF: MY_PASSWORD
+      OPSIRRA_DATABASE_MYSQL_PROFILES_PROBEMY_TRUSTSTOREREF: MY_STORE
+      OPSIRRA_DATABASE_MYSQL_PROFILES_PROBEMY_TRUSTPASSWORDREF: MY_STORE_PASSWORD
+  probe-pg:
+    image: postgres:17-alpine
+    pull_policy: never
+    networks:
+      pg_probe: {ipv4_address: 10.237.86.3}
+    environment:
+      POSTGRES_DB: diagnostics
+      POSTGRES_PASSWORD_FILE: /tls/admin
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: [postgres, -c, ssl=on, -c, ssl_cert_file=/tls/server.crt, -c, ssl_key_file=/tls/server.key, -c, hba_file=/tls/hba]
+    volumes:
+      - probe_pg_data:/var/lib/postgresql/data
+      - /etc/opsirra/database-probe/pg:/tls:ro
+      - /etc/opsirra/database-probe/pg/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d diagnostics"]
+      interval: 5s
+      retries: 30
+  probe-my:
+    image: mysql:8.4
+    pull_policy: never
+    networks:
+      my_probe: {ipv4_address: 10.237.86.11}
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: /tls/admin
+      MYSQL_ROOT_HOST: localhost
+    command: [--require-secure-transport=ON, --ssl-ca=/tls/ca.crt, --ssl-cert=/tls/server.crt, --ssl-key=/tls/server.key, --mysqlx=OFF, --skip-name-resolve]
+    volumes:
+      - probe_my_data:/var/lib/mysql
+      - /etc/opsirra/database-probe/my:/tls:ro
+      - /etc/opsirra/database-probe/my/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "--protocol=tcp", "-h127.0.0.1", "ping"]
+      interval: 5s
+      retries: 30
+volumes:
+  probe_pg_data:
+  probe_my_data:
+networks:
+  pg_probe:
+    internal: true
+    ipam:
+      config: [{subnet: 10.237.86.0/29}]
+  my_probe:
+    internal: true
+    ipam:
+      config: [{subnet: 10.237.86.8/29}]
