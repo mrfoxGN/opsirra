@@ -1,5 +1,9 @@
 package com.opsirra.monitoring;
 
+import com.opsirra.database.*;
+import com.opsirra.database.internal.SyntheticKeyValue;
+import com.opsirra.database.DatabaseDiagnostics.*;
+import com.opsirra.database.DatabaseCatalog.*;
 import com.opsirra.ai.Agent;
 import com.opsirra.ai.StructuredModel;
 import com.opsirra.monitoring.Rule.*;
@@ -28,7 +32,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest(properties = {"opsirra.destinations=PROMETHEUS=http://metrics,LOKI=http://logs",
+@org.springframework.context.annotation.Import(SyntheticKeyValue.class)
+@SpringBootTest(properties = {"opsirra.database.enabled=true", "spring.datasource.hikari.maximum-pool-size=2",
+        "opsirra.destinations=PROMETHEUS=http://metrics,LOKI=http://logs",
         "opsirra.ai.enabled=true", "opsirra.ai.model=probe:1", "opsirra.ai.url=http://127.0.0.1:1"})
 @Testcontainers(disabledWithoutDocker = true)
 @RecordApplicationEvents
@@ -80,6 +86,60 @@ class LifecycleTest {
         rules.apply(rule,mapping,at,Detector.classify(rule.config(),mapping,at,List.of(point)),30);
     }
 
+    @Autowired DatabaseCatalog catalog;
+    @Autowired DatabaseDiagnostics diagnostics;
+    @Autowired SyntheticKeyValue cache;
+
+    private Request ping(UUID service, UUID target) {
+        return new Request(UUID.randomUUID(), UUID.randomUUID(), service, target,
+                java.util.Set.of(Capability.CONNECTIVITY, Capability.DEADLOCKS), null);
+    }
+
+    private void checkBindings(UUID first, UUID second) {
+        var provider = new ProviderId("key-value");
+        assertEquals(2, diagnostics.providers().size());
+        assertThrows(IllegalArgumentException.class, () -> catalog.register(
+                new Registration("missing","lab",new ProviderId("postgresql"),"cache-0")));
+        var remote = catalog.register(new Registration("remote","prod",provider,"remote"));
+        assertThrows(IllegalArgumentException.class, () -> catalog.bind(first,remote.id(),Relationship.CACHE,true));
+        var id = catalog.register(new Registration("cache","lab",provider,"cache-0")).id();
+        assertEquals(Status.DISABLED, catalog.testConnection(id).status());
+        catalog.enabled(id,true);
+        assertEquals(Status.PERMISSION_DENIED, diagnostics.diagnose(ping(first,id)).status());
+        catalog.bind(first,id,Relationship.CACHE,true);
+        catalog.bind(second,id,Relationship.CACHE,false);
+        assertEquals(Status.PERMISSION_DENIED, diagnostics.diagnose(ping(second,id)).status());
+        catalog.bind(second,id,Relationship.CACHE,true);
+        var result = diagnostics.diagnose(ping(second,id));
+        assertEquals(Status.PARTIAL,result.status());
+        assertEquals(DatabaseDiagnostics.Scope.NODE,result.findings().getFirst().evidence().getFirst().provenance().scope());
+        assertEquals(Status.UNSUPPORTED,result.findings().getLast().assessment().status());
+        assertEquals(1,catalog.forService(second).size());
+    }
+
+    private void duringOutage(UUID service, Runnable monitoring) throws Exception {
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var jobs = new java.util.ArrayList<java.util.concurrent.Future<Result>>();
+            try {
+                for (int i=1; i<=4; i++) {
+                    var name = "cache-" + i;
+                    var id = catalog.register(new Registration(name,"lab",new ProviderId("key-value"),name)).id();
+                    catalog.enabled(id,true);
+                    catalog.bind(service,id,Relationship.CACHE,true);
+                    jobs.add(workers.submit(() -> diagnostics.diagnose(ping(service,id))));
+                }
+                assertTrue(cache.entered.await(4,java.util.concurrent.TimeUnit.SECONDS));
+                assertEquals(5,catalog.forService(service).size());
+                assertEquals(Status.BUSY,catalog.testConnection(UUID.randomUUID()).status());
+                monitoring.run();
+                assertTrue(jobs.stream().noneMatch(java.util.concurrent.Future::isDone));
+            } finally {
+                cache.resume.countDown();
+            }
+            for (var job : jobs) assertEquals(Status.UNAVAILABLE,job.get().status());
+        }
+    }
+
     record Synthetic(String summary) {}
 
     @Test void lifecycle(@Autowired Hub hub, @Autowired TransactionTemplate tx,
@@ -93,6 +153,7 @@ class LifecycleTest {
         var logs = hub.add(new Source("logs", Source.Type.LOKI, "http://logs", null));
         var rule = create("shop",metrics.getId(),logs.getId());
         var other = create("pay",metrics.getId(),logs.getId());
+        checkBindings(rule.serviceId(),other.serviceId());
         var id = rule.id();
         evaluate(rule,1,"0");
         var second = rules.get(id,false);
@@ -103,12 +164,16 @@ class LifecycleTest {
         });
         assertEquals(0,events.stream(IncidentOpened.class).count());
         assertEquals(second,rules.get(id,false));
-        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
-            var a = pool.submit(() -> evaluate(second,2,"0"));
-            var b = pool.submit(() -> evaluate(second,2,"0"));
-            a.get();
-            b.get();
-        }
+        duringOutage(rule.serviceId(), () -> {
+            try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+                var a = pool.submit(() -> evaluate(second,2,"0"));
+                var b = pool.submit(() -> evaluate(second,2,"0"));
+                a.get();
+                b.get();
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
         evaluate(second,2,"0");
         evaluate(rules.get(id,false),3,"0");
         var open = db.sql("select id from incident").query(UUID.class).single();

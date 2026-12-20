@@ -41,6 +41,11 @@ class PersistenceTest {
         registry.add("spring.flyway.password", () -> MIGRATION);
     }
 
+    @Test void diagnosticsDefaultOff(@Autowired com.opsirra.database.DatabaseCatalog catalog) {
+        assertEquals(com.opsirra.database.DatabaseDiagnostics.Status.DISABLED,
+                catalog.testConnection(UUID.randomUUID()).status());
+    }
+
     @Test void runtimeIsRestricted(@Autowired JdbcClient db) {
         assertTrue(db.sql("""
                 select current_user = 'opsirra_app'

@@ -7,6 +7,7 @@ class ArchitectureTest {
     @Test void boundaries() {
         var modules = ApplicationModules.of(OpsirraApplication.class);
         modules.getModuleByName("ai").orElseThrow();
+        modules.getModuleByName("database").orElseThrow();
         modules.verify();
     }
 }
