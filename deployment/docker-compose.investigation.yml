@@ -1,0 +1,4 @@
+services:
+  core:
+    image: opsirra-core:orchestration-c
+    pull_policy: never

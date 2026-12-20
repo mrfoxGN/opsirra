@@ -1,0 +1,819 @@
+package com.opsirra.investigation.internal;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.opsirra.investigation.*;
+import com.opsirra.investigation.Execution.*;
+import com.opsirra.investigation.Investigation.Id;
+import com.opsirra.investigation.InvestigationAgent.*;
+import com.opsirra.shared.Snapshots;
+import com.opsirra.investigation.InvestigationEngine.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.BiFunction;
+import java.math.BigDecimal;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.*;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.*;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.*;
+import org.testcontainers.utility.MountableFile;
+import static com.opsirra.investigation.Investigations.Status.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+@Testcontainers
+class InvestigationPersistenceTest {
+    static final String password = UUID.randomUUID().toString();
+    @Container static final PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:17-alpine")
+            .withImagePullPolicy(image -> false)
+            .withEnv("CORE_APP_PASSWORD", password).withEnv("CORE_MIGRATION_PASSWORD",password)
+            .withCopyFileToContainer(MountableFile.forHostPath("../deployment/roles.sql"),
+                    "/docker-entrypoint-initdb.d/roles.sql");
+    static final UUID service = UUID.randomUUID(), incident = UUID.randomUUID();
+    static JdbcClient db;
+    static TransactionTemplate tx;
+    static int upgrades;
+    static final String wideKey = "measurement." + "x".repeat(68);
+    static final Set<String> codes = Set.of(wideKey,"fixture","1","observe","count","items","up","analysis","sample","unavailable");
+
+    @BeforeAll static void setup() {
+        migrate("5");
+        var source = new DriverManagerDataSource(pg.getJdbcUrl(),"opsirra_app",password);
+        db = JdbcClient.create(source);
+        tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        var metrics = UUID.randomUUID();
+        var logs = UUID.randomUUID();
+        var rule = UUID.randomUUID();
+        db.sql("""
+                insert into data_source(id,name,integration_type,endpoint,connection_status,created_at,updated_at)
+                values (?,'metrics','PROMETHEUS','http://metrics','UNKNOWN',now(),now()),
+                       (?,'logs','LOKI','http://logs','UNKNOWN',now(),now())
+                """).params(metrics,logs).update();
+        db.sql("""
+                insert into monitored_service(id,name,environment,metrics_id,logs_id,metrics_service,
+                metrics_environment,logs_service,logs_environment)
+                values (?,'shop','lab',?,?,'shop','lab','shop','lab')
+                """).params(service,metrics,logs).update();
+        db.sql("insert into monitoring_rule(id,service_id,kind,enabled,config,state) values (?,?,'test',false,'{}','{}')")
+                .params(rule,service).update();
+        db.sql("insert into incident values (?,?,?,'HIGH','OPEN',now(),'{}')").params(incident,rule,service).update();
+        upgrades = migrate("6");
+    }
+
+    static int migrate(String version) {
+        return Flyway.configure().dataSource(pg.getJdbcUrl(),"opsirra_migrate",password)
+                .target(version).load().migrate().migrationsExecuted;
+    }
+
+    InvestigationStore store(int lease) {
+        var history = new ExecutionHistory(db,new Snapshots(new ObjectMapper().findAndRegisterModules()),codes);
+        return new InvestigationStore(db,tx,history,lease);
+    }
+
+    final InvestigationStore runs = store(60);
+    final Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+    final Id id = new Id(UUID.randomUUID());
+    final UUID request = UUID.randomUUID();
+    final Investigation context = new Investigation(id,UUID.randomUUID(),incident,service,"lab",
+            now.minusSeconds(60),now,now.plusSeconds(300));
+
+    void start() {
+        runs.create(request,context);
+        runs.start(id);
+    }
+
+    Result result(int count, String key) {
+        var cap = new Capability("observe");
+        var metadata = new Metadata(new InvestigationAgent.Id("fixture"),"1",Role.COLLECTOR,Set.of(cap));
+        var attempt = new Attempt(UUID.randomUUID(),id,metadata,cap);
+        var inputs = new Request(context,attempt,new Budget(context.deadline(),101),Map.of());
+        var p = new Evidence.Provenance(attempt,service,"observe",now,now);
+        List<Output> items = new ArrayList<>();
+        for (int i=0;i<count;i++)
+            items.add(new Evidence(UUID.randomUUID(),p,key,i%2==0 ?
+                    new Evidence.Measurement(BigDecimal.TEN,"items") : new Evidence.State("up")));
+        return new Result(inputs,Status.SUCCESS,Failure.NONE,Duration.ofMillis(12),items);
+    }
+
+    @Test void upgradeAndPrivileges() {
+        assertEquals(1,upgrades);
+        assertEquals("OPEN",db.sql("select status from incident where id=?").param(incident).query(String.class).single());
+        assertTrue(db.sql("""
+                select not has_table_privilege('investigation','DELETE')
+                and not has_column_privilege('investigation','request_id','UPDATE')
+                and not has_column_privilege('investigation','status','INSERT')
+                and not has_table_privilege('investigation_evidence','UPDATE')
+                and not has_table_privilege('investigation_execution','DELETE')
+                """).query(Boolean.class).single());
+        var wrong = new Investigation(id,context.correlationId(),incident,service,"prod",
+                context.windowStart(),now,context.deadline());
+        assertThrows(DataAccessException.class,()->runs.create(request,wrong));
+    }
+
+    @Test void stableIdentityAndReinvestigation() throws Exception {
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(()->runs.create(request,context));
+            var b = pool.submit(()->runs.create(request,context));
+            assertEquals(a.get(),b.get());
+        }
+        assertEquals(PENDING,runs.get(id).status());
+        assertThrows(IllegalArgumentException.class,()->runs.create(UUID.randomUUID(),context));
+        var other = new Investigation(new Id(UUID.randomUUID()),UUID.randomUUID(),incident,service,"lab",
+                context.windowStart(),now,context.deadline());
+        assertThrows(IllegalArgumentException.class,()->runs.create(request,other));
+        assertEquals(other,runs.create(UUID.randomUUID(),other).context());
+    }
+
+    @Test void lifecycleAndTerminalImmutability() {
+        runs.create(request,context);
+        assertThrows(IllegalStateException.class,()->runs.finish(id,COMPLETED,Failure.NONE));
+        assertThrows(IllegalArgumentException.class,()->runs.finish(id,FAILED,Failure.NONE));
+        var running = runs.start(id);
+        assertEquals(RUNNING,running.status());
+        assertNotNull(running.startedAt());
+        assertThrows(IllegalStateException.class,()->runs.start(id));
+        runs.record(result(1,"count"));
+        var done = runs.finish(id,COMPLETED,Failure.NONE);
+        assertNotNull(done.completedAt());
+        assertEquals(done,store(60).create(request,context));
+        assertThrows(IllegalStateException.class,()->runs.finish(id,CANCELLED,Failure.CANCELLED));
+        assertThrows(IllegalStateException.class,()->runs.record(result(1,"count")));
+        assertThrows(DataAccessException.class,()->db.sql("update investigation set status='FAILED',failure='BUSY' where id=?")
+                .param(id.value()).update());
+    }
+
+    @Test void directAppendsCannotMutateClosedHistory() {
+        start();
+        var result = result(1,"count");
+        runs.record(result);
+        runs.finish(id,COMPLETED,Failure.NONE);
+        assertThrows(DataAccessException.class,()->db.sql("""
+                insert into investigation_evidence(id,execution_id,ordinal,source_id,operation,observed_at,
+                    collected_at,metric,state) values (gen_random_uuid(),?,1,?,'observe',now(),now(),'count','up')
+                """).params(result.request().attempt().id(),service).update());
+        assertEquals(1,runs.history(id).getFirst().evidence().size());
+    }
+
+    @Test void pendingCancellation() {
+        runs.create(request,context);
+        assertEquals(CANCELLED,runs.finish(id,CANCELLED,Failure.CANCELLED).status());
+        assertThrows(IllegalStateException.class,()->runs.start(id));
+    }
+
+    @Test void timeoutIsTerminal() {
+        start();
+        assertEquals(TIMED_OUT,runs.finish(id,TIMED_OUT,Failure.DEADLINE).status());
+        assertThrows(IllegalStateException.class,()->runs.recover(id));
+    }
+
+    @Test void failureRetainsOnlyTheReasonCode() {
+        start();
+        var failed = runs.finish(id,FAILED,Failure.UNAVAILABLE);
+        assertEquals(FAILED,failed.status());
+        assertEquals(Failure.UNAVAILABLE,store(60).get(id).failure());
+    }
+
+    @Test void concurrentFinishHasOneWinner() throws Exception {
+        start();
+        var gate = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var jobs = new ArrayList<Future<Boolean>>();
+            for (var status : List.of(FAILED,CANCELLED)) jobs.add(pool.submit(()-> {
+                gate.await();
+                try {
+                    runs.finish(id,status,status==FAILED ? Failure.UNAVAILABLE : Failure.CANCELLED);
+                    return true;
+                } catch (IllegalStateException conflict) { return false; }
+            }));
+            assertNotEquals(jobs.getFirst().get(),jobs.getLast().get());
+        }
+    }
+
+    @Test void evidenceSurvivesRestartAndPartialCompletion() {
+        start();
+        assertThrows(IllegalStateException.class,()->runs.finish(id,PARTIAL,Failure.UNAVAILABLE));
+        var result = result(2,"count");
+        runs.record(result);
+        var failure = new Result(result(0,"count").request(),Status.FAILED,Failure.UNAVAILABLE,Duration.ZERO,List.of());
+        runs.record(failure);
+        assertThrows(IllegalStateException.class,()->runs.finish(id,COMPLETED,Failure.NONE));
+        assertEquals(PARTIAL,runs.finish(id,PARTIAL,Failure.UNAVAILABLE).status());
+        var history = store(60).history(id);
+        assertEquals(2,history.size());
+        assertEquals(result.outputs(),history.getFirst().evidence());
+        assertEquals(result.elapsed(),history.getFirst().elapsed());
+        assertEquals(Failure.UNAVAILABLE,history.getLast().failure());
+    }
+
+    @Test void boundsAndUnapprovedFieldsRollBackAtomically() {
+        start();
+        assertThrows(IllegalArgumentException.class,()->runs.record(result(1,"api_secret")));
+        assertTrue(runs.history(id).isEmpty());
+        runs.record(result(100,"count"));
+        assertThrows(IllegalStateException.class,()->runs.record(result(1,"count")));
+        assertEquals(1,runs.history(id).size());
+    }
+
+    @Test void liveOwnerIsProtectedAndExpiredOwnerIsFenced() {
+        var owner = store(1);
+        owner.create(request,context);
+        owner.start(id);
+        owner.renew(id);
+        owner.record(result(1,"count"));
+        assertThrows(IllegalStateException.class,()->runs.renew(id));
+        assertThrows(IllegalStateException.class,()->runs.recover(id));
+        assertThrows(IllegalStateException.class,()->runs.finish(id,FAILED,Failure.BUSY));
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4)).until(() ->
+                db.sql("select lease_until<=clock_timestamp() from investigation where id=?")
+                        .param(id.value()).query(Boolean.class).single());
+        assertThrows(IllegalStateException.class,()->owner.renew(id));
+        assertThrows(IllegalStateException.class,()->owner.record(result(1,"count")));
+        assertEquals(INTERRUPTED,runs.recover(id).status());
+        assertEquals(Failure.OWNER_LOST,runs.get(id).failure());
+        assertEquals(1,runs.history(id).size());
+        assertThrows(IllegalStateException.class,()->runs.start(id));
+    }
+    private record Synthetic(Metadata metadata, BiFunction<Request,Cancellation,Result> action)
+            implements InvestigationAgent {
+        public Result execute(Request request, Cancellation cancellation) {
+            return action.apply(request,cancellation);
+        }
+    }
+
+    private final Capability observe = new Capability("observe");
+    private final Step collect = new Step(Role.COLLECTOR,observe,new Budget(context.deadline(),2));
+
+    private Synthetic agent(Role role, BiFunction<Request,Cancellation,Result> action) {
+        String name = role==Role.COLLECTOR ? "fixture" : "analysis";
+        return new Synthetic(new Metadata(new InvestigationAgent.Id(name),"1",role,Set.of(observe)),action);
+    }
+
+    private StagedEngine engine(InvestigationStore store, InvestigationAgent... agents) {
+        var history = new ExecutionHistory(db,new Snapshots(new ObjectMapper().findAndRegisterModules()),codes);
+        return new StagedEngine(store,new AgentRegistry(List.of(agents)),history,new AgentCapacity(2,3,4));
+    }
+
+    private Plan plan(Step... steps) { return new Plan(request,context,List.of(steps)); }
+
+    private Result success(Request req) {
+        var p = new Evidence.Provenance(req.attempt(),service,"observe",now,now);
+        return new Result(req,Status.SUCCESS,Failure.NONE,Duration.ZERO,
+                List.of(new Evidence(UUID.randomUUID(),p,"count",new Evidence.State("up"))));
+    }
+
+    @Test void sequentialEvidenceThenReasoningWithoutTransaction() {
+        var order = new CopyOnWriteArrayList<Role>();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            order.add(Role.COLLECTOR);
+            return success(req);
+        }),agent(Role.REASONER,(req,token)-> {
+            assertEquals(1,runs.history(id).size());
+            order.add(Role.REASONER);
+            return new Result(req,Status.SUCCESS,Failure.NONE,Duration.ZERO,
+                    List.of(new Conclusion("synthetic",req.inputs().keySet())));
+        }));
+        var plan = plan(collect,new Step(Role.REASONER,observe,collect.budget()));
+        assertThrows(IllegalStateException.class,()->tx.executeWithoutResult(t->engine.execute(plan,()->false)));
+        assertEquals(COMPLETED,engine.execute(plan,()->false).status());
+        assertEquals(List.of(Role.COLLECTOR,Role.REASONER),order);
+        assertEquals(2,runs.history(id).size());
+        assertEquals(1,runs.history(id).getFirst().evidence().size());
+    }
+
+    @Test void missingAgentIsExplicit() {
+        var outcome = engine(runs).execute(plan(collect),()->false);
+        assertEquals(FAILED,outcome.status());
+        assertEquals(Failure.UNSUPPORTED,outcome.failure());
+        assertTrue(runs.history(id).isEmpty());
+    }
+
+    @Test void sanitizedExceptionAndPartialOutcome() {
+        var calls = new AtomicInteger();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            if (calls.incrementAndGet()==1) throw new IllegalStateException("never-persist");
+            return success(req);
+        }));
+        assertEquals(PARTIAL,engine.execute(plan(collect,collect),()->false).status());
+        var records = runs.history(id);
+        assertEquals(2,records.size());
+        assertEquals(Failure.INTERNAL_ERROR,records.getFirst().failure());
+        assertFalse(records.toString().contains("never-persist"));
+        assertEquals(Status.SUCCESS,records.getLast().status());
+    }
+
+    @Test void invalidResultsBecomeSanitizedFailures() {
+        var calls = new AtomicInteger();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)->switch(calls.incrementAndGet()) {
+            case 1 -> null;
+            case 2 -> result(1,"count");
+            default -> new Result(req,Status.SUCCESS,Failure.NONE,Duration.ZERO,List.of(new Evidence(
+                    UUID.randomUUID(),new Evidence.Provenance(req.attempt(),service,"observe",now,now),
+                    "not_approved",new Evidence.State("up"))));
+        }));
+        assertEquals(FAILED,engine.execute(plan(collect,collect,collect),()->false).status());
+        assertEquals(3,runs.history(id).size());
+        assertTrue(runs.history(id).stream().allMatch(r->r.failure()==Failure.INVALID_OUTPUT && r.evidence().isEmpty()));
+    }
+
+    @Test void longCallRenewsAndDuplicateNeverDispatches() throws Exception {
+        var owner = store(1);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var engine = engine(owner,agent(Role.COLLECTOR,(req,token)-> {
+            calls.incrementAndGet();
+            entered.countDown();
+            try { release.await(5,TimeUnit.SECONDS); } catch (InterruptedException e) { throw new AssertionError(e); }
+            return success(req);
+        }));
+        var plan = plan(collect);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(()->engine.execute(plan,()->false));
+            try {
+                assertTrue(entered.await(3,TimeUnit.SECONDS));
+                var initial = runs.get(id).leaseUntil();
+                assertEquals(RUNNING,engine.execute(plan,()->false).status());
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4))
+                        .until(()->runs.get(id).leaseUntil().isAfter(initial.plusSeconds(1)));
+                assertThrows(IllegalStateException.class,()->runs.recover(id));
+            } finally { release.countDown(); }
+            assertEquals(COMPLETED,first.get().status());
+            assertEquals(COMPLETED,engine.execute(plan,()->false).status());
+            assertEquals(1,calls.get());
+        }
+    }
+
+    private Result block(Request req,Cancellation token) {
+        while (!token.requested() && !Thread.currentThread().isInterrupted())
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
+        return success(req);
+    }
+
+    @Test void deadlineInterruptsAndDiscardsLateOutput() {
+        var engine = engine(runs,agent(Role.COLLECTOR,this::block));
+        var limited = new Step(Role.COLLECTOR,observe,new Budget(Instant.now().plusMillis(600),1));
+        assertEquals(TIMED_OUT,engine.execute(plan(limited,collect),()->false).status());
+        var records = runs.history(id);
+        assertEquals(1,records.size());
+        assertEquals(Status.TIMEOUT,records.getFirst().status());
+        assertTrue(records.getFirst().evidence().isEmpty());
+    }
+
+    @Test void cancellationStopsScheduling() {
+        var stop = new AtomicBoolean();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            stop.set(true);
+            return block(req,token);
+        }));
+        assertEquals(CANCELLED,engine.execute(plan(collect,collect),stop::get).status());
+        assertEquals(1,runs.history(id).size());
+        assertEquals(Failure.CANCELLED,runs.history(id).getFirst().failure());
+    }
+
+    @Test void ownershipLossStopsWorkWithoutOverwritingTerminalState() {
+        var owner = store(1);
+        var calls = new AtomicInteger();
+        var engine = engine(owner,agent(Role.COLLECTOR,(req,token)-> {
+            calls.incrementAndGet();
+            owner.finish(id,CANCELLED,Failure.CANCELLED);
+            return block(req,token);
+        }));
+        assertEquals(CANCELLED,engine.execute(plan(collect,collect),()->false).status());
+        assertTrue(runs.history(id).isEmpty());
+        assertEquals(1,calls.get());
+    }
+
+    @Test void simultaneousClaimsExecuteExactlyOnce() throws Exception {
+        var gate = new CyclicBarrier(2);
+        var count = new AtomicInteger();
+        var collector = agent(Role.COLLECTOR,(req,token)-> {
+            count.incrementAndGet();
+            return success(req);
+        });
+        var first = engine(runs,collector);
+        var second = engine(store(60),collector);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(()-> { gate.await(); return first.execute(plan(collect),()->false); });
+            var b = pool.submit(()-> { gate.await(); return second.execute(plan(collect),()->false); });
+            a.get(5,TimeUnit.SECONDS);
+            b.get(5,TimeUnit.SECONDS);
+        }
+        assertEquals(COMPLETED,runs.get(id).status());
+        assertEquals(1,runs.history(id).size());
+        assertEquals(1,count.get());
+    }
+
+    @Test void expiredInvestigationCannotDispatch() {
+        var past = new Investigation(id,context.correlationId(),incident,service,"lab",now.minusSeconds(60),
+                now.minusSeconds(20),now.minusSeconds(10));
+        var plan = new Plan(request,past,List.of(new Step(Role.COLLECTOR,observe,new Budget(past.deadline(),1))));
+        assertEquals(TIMED_OUT,engine(runs).execute(plan,()->false).status());
+        assertTrue(runs.history(id).isEmpty());
+    }
+
+    @Test void preCancelledRequestDoesNotInvokeAgent() {
+        var count = new AtomicInteger();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            count.incrementAndGet();
+            return success(req);
+        }));
+        assertEquals(CANCELLED,engine.execute(plan(collect),()->true).status());
+        assertTrue(runs.history(id).isEmpty());
+        assertEquals(0,count.get());
+    }
+
+    @Test void agentPartialDeadlineRetainsEvidenceAndStops() {
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)->
+                new Result(req,Status.PARTIAL,Failure.DEADLINE,Duration.ZERO,success(req).outputs())));
+        var run = engine.execute(plan(collect,collect),()->false);
+        assertEquals(PARTIAL,run.status());
+        assertEquals(Failure.DEADLINE,run.failure());
+        assertEquals(1,runs.history(id).size());
+        assertEquals(1,runs.history(id).getFirst().evidence().size());
+    }
+
+    @Test void successiveAgentsReceiveOnlyCommittedValidEvidence() {
+        var seen = new ArrayList<EvidenceSnapshot>();
+        var collector = agent(Role.COLLECTOR,(req,token)-> {
+            seen.add(req.snapshot());
+            return switch (seen.size()) {
+                case 1 -> success(req);
+                case 2 -> throw new IllegalStateException("untrusted response");
+                case 3 -> result(1,"count"); // Wrong execution.
+                default -> new Result(req,Status.PARTIAL,Failure.UNAVAILABLE,Duration.ZERO,success(req).outputs());
+            };
+        });
+        var reasoner = agent(Role.REASONER,(req,token)-> {
+            seen.add(req.snapshot());
+            return new Result(req,Status.SUCCESS,Failure.NONE,Duration.ZERO,
+                    List.of(new Conclusion("synthetic",req.inputs().keySet())));
+        });
+        var plan = plan(collect,collect,collect,collect,new Step(Role.REASONER,observe,collect.budget()));
+        assertEquals(PARTIAL,engine(runs,collector,reasoner).execute(plan,()->false).status());
+        assertEquals(List.of(0,1,1,1,2),seen.stream().map(s->s.items().size()).toList());
+        assertEquals(seen.get(1),seen.get(3));
+        assertEquals(Failure.INVALID_OUTPUT,runs.history(id).get(2).failure());
+        var rebuilt = store(60).snapshot(id);
+        assertEquals(seen.getLast(),rebuilt);
+        assertEquals(List.copyOf(seen.getLast().items().values()),List.copyOf(rebuilt.items().values()));
+        assertTrue(rebuilt.items().values().stream().allMatch(e->e.provenance().producer().investigationId().equals(id)));
+        assertTrue(runs.snapshot(new Id(UUID.randomUUID())).items().isEmpty());
+    }
+
+    @Test void truncatedViewRetainsAllDurableObservations() {
+        start();
+        var request = result(0,"count").request();
+        var p = new Evidence.Provenance(request.attempt(),service,"observe",now,now);
+        var outputs = new ArrayList<Output>();
+        for (int i=0;i<100;i++) {
+            var value = new BigDecimal("12345678901234567890123456789012345678");
+            outputs.add(new Evidence(UUID.randomUUID(),p,wideKey,new Evidence.Measurement(value,"items")));
+        }
+        runs.record(new Result(request,Status.SUCCESS,Failure.NONE,Duration.ZERO,outputs));
+        var snapshot = runs.snapshot(id);
+        assertTrue(snapshot.truncated());
+        assertEquals(100,snapshot.omissions().byteLimit()+snapshot.items().size());
+        assertEquals(100,store(60).history(id).getFirst().evidence().size());
+        assertEquals(snapshot,store(60).snapshot(id));
+    }
+
+    private Investigation fresh(Instant deadline) {
+        return new Investigation(new Id(UUID.randomUUID()),UUID.randomUUID(),incident,service,"lab",
+                context.windowStart(),now,deadline);
+    }
+
+    private StagedPlan staged(Investigation scope, Step... steps) {
+        return new StagedPlan(UUID.randomUUID(),scope,List.of(new Stage(List.of(steps))));
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5,TimeUnit.SECONDS)) throw new AssertionError("Barrier not reached");
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test void partialInvestigationEndToEnd() {
+        var barrier = new CountDownLatch(3);
+        var shared = new AtomicReference<EvidenceSnapshot>();
+        var consumed = new AtomicReference<EvidenceSnapshot>();
+        var collectors = new ArrayList<InvestigationAgent>();
+        var steps = new ArrayList<Step>();
+        for (var name : List.of("fixture","sample","unavailable")) {
+            var capability = new Capability(name);
+            var metadata = new Metadata(new InvestigationAgent.Id(name),"1",Role.COLLECTOR,Set.of(capability));
+            steps.add(new Step(Role.COLLECTOR,capability,collect.budget()));
+            collectors.add(new Synthetic(metadata,(req,token)-> {
+                shared.compareAndSet(null,req.snapshot());
+                assertSame(shared.get(),req.snapshot());
+                barrier.countDown();
+                await(barrier);
+                return switch (name) {
+                    case "fixture" -> success(req);
+                    case "sample" -> new Result(req,Status.PARTIAL,Failure.UNAVAILABLE,Duration.ZERO,success(req).outputs());
+                    default -> throw new IllegalStateException("synthetic failure");
+                };
+            }));
+        }
+        var agents = new ArrayList<>(collectors);
+        agents.add(agent(Role.REASONER,(req,token)-> {
+            assertEquals(3,runs.history(id).size());
+            assertEquals(2,req.inputs().size());
+            consumed.set(req.snapshot());
+            return new Result(req,Status.SUCCESS,Failure.NONE,Duration.ZERO,
+                    List.of(new Conclusion("synthetic",req.inputs().keySet())));
+        }));
+        var reasoning = new Step(Role.REASONER,observe,collect.budget());
+        var plan = new StagedPlan(request,context,List.of(new Stage(steps),new Stage(List.of(reasoning))));
+        var outcome = engine(runs,agents.toArray(InvestigationAgent[]::new)).execute(plan,()->false);
+
+        var reopened = store(60);
+        assertEquals(outcome,reopened.get(id));
+        assertEquals(PARTIAL,outcome.status());
+        assertEquals(Failure.UNAVAILABLE,outcome.failure());
+        assertNotNull(outcome.completedAt());
+        assertNull(outcome.leaseUntil());
+        var records = reopened.history(id);
+        assertEquals(List.of(Status.SUCCESS,Status.PARTIAL,Status.FAILED,Status.SUCCESS),
+                records.stream().map(Investigations.Recorded::status).toList());
+        assertEquals(Failure.INTERNAL_ERROR,records.get(2).failure());
+        assertEquals(Role.REASONER,records.getLast().attempt().agent().role());
+        assertEquals(consumed.get(),reopened.snapshot(id));
+        for (int i=0; i<2; i++) {
+            var record = records.get(i);
+            var evidence = record.evidence().getFirst();
+            assertEquals(evidence,consumed.get().items().get(evidence.id()));
+            var provenance = evidence.provenance();
+            assertEquals(record.attempt(),provenance.producer());
+            assertEquals(collectors.get(i).metadata(),provenance.producer().agent());
+            assertEquals(id,provenance.producer().investigationId());
+            assertEquals(service,provenance.sourceId());
+            assertEquals(now,provenance.observedAt());
+        }
+    }
+
+    @Test void parallelStageSharesOneSnapshotAndCommitsInPlanOrder() {
+        var both = new CountDownLatch(2);
+        var secondReady = new CountDownLatch(1);
+        var snapshots = new ConcurrentHashMap<Integer,EvidenceSnapshot>();
+        var attempts = new ConcurrentHashMap<Integer,UUID>();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            int position = req.budget().maxOutputs();
+            snapshots.put(position,req.snapshot());
+            attempts.put(position,req.attempt().id());
+            both.countDown();
+            await(both);
+            if (position==1) await(secondReady);
+            else secondReady.countDown();
+            return success(req);
+        }),agent(Role.REASONER,(req,token)-> {
+            snapshots.put(3,req.snapshot());
+            assertEquals(2,runs.history(id).size());
+            return new Result(req,Status.SUCCESS,Failure.NONE,Duration.ZERO,
+                    List.of(new Conclusion("synthetic",req.inputs().keySet())));
+        }));
+        var first = new Step(Role.COLLECTOR,observe,new Budget(context.deadline(),1));
+        var plan = new StagedPlan(request,context,List.of(new Stage(List.of(first,collect)),
+                new Stage(List.of(new Step(Role.REASONER,observe,collect.budget())))));
+        assertEquals(COMPLETED,engine.execute(plan,()->false).status());
+        assertSame(snapshots.get(1),snapshots.get(2));
+        assertTrue(snapshots.get(1).items().isEmpty());
+        assertThrows(UnsupportedOperationException.class,()->snapshots.get(1).items().clear());
+        assertEquals(2,snapshots.get(3).items().size());
+        assertEquals(snapshots.get(3),store(60).snapshot(id));
+        assertEquals(List.of(attempts.get(1),attempts.get(2)),runs.history(id).stream()
+                .limit(2).map(r->r.attempt().id()).toList());
+    }
+
+    @Test void globalAndLocalLimitsAndInvestigationAdmission() throws Exception {
+        var localFull = new CountDownLatch(3);
+        var globalFull = new CountDownLatch(4);
+        var release = new CountDownLatch(1);
+        var active = new AtomicInteger();
+        var maximum = new AtomicInteger();
+        var local = new AtomicInteger();
+        var localMaximum = new AtomicInteger();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            boolean first = req.context().id().equals(id);
+            maximum.accumulateAndGet(active.incrementAndGet(),Math::max);
+            if (first) {
+                localMaximum.accumulateAndGet(local.incrementAndGet(),Math::max);
+                localFull.countDown();
+            }
+            globalFull.countDown();
+            try {
+                await(release);
+                return success(req);
+            } finally {
+                active.decrementAndGet();
+                if (first) local.decrementAndGet();
+            }
+        }));
+        var other = fresh(context.deadline());
+        var third = fresh(context.deadline());
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var a = pool.submit(()->engine.execute(staged(context,collect,collect,collect,collect),()->false));
+            try {
+                await(localFull);
+                var b = pool.submit(()->engine.execute(staged(other,collect,collect),()->false));
+                await(globalFull);
+                assertThrows(Busy.class,()->engine.execute(staged(third,collect),()->false));
+                assertThrows(NoSuchElementException.class,()->runs.get(third.id()));
+                release.countDown();
+                assertEquals(COMPLETED,b.get(5,TimeUnit.SECONDS).status());
+            } finally {
+                release.countDown();
+            }
+            assertEquals(COMPLETED,a.get(5,TimeUnit.SECONDS).status());
+        }
+        assertEquals(3,localMaximum.get());
+        assertEquals(4,maximum.get());
+        assertEquals(0,active.get());
+        assertEquals(COMPLETED,engine.execute(staged(third,collect),()->false).status());
+    }
+
+    @Test void independentExceptionsAndTimeoutNeverCancelSibling() {
+        var all = new CountDownLatch(3);
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            all.countDown();
+            await(all);
+            return switch(req.budget().maxOutputs()) {
+                case 1 -> throw new IllegalArgumentException("sensitive");
+                case 2 -> block(req,token);
+                default -> success(req);
+            };
+        }));
+        var plan = staged(context,new Step(Role.COLLECTOR,observe,new Budget(context.deadline(),1)),
+                new Step(Role.COLLECTOR,observe,new Budget(Instant.now().plusSeconds(1),2)),
+                new Step(Role.COLLECTOR,observe,new Budget(context.deadline(),3)));
+        var outcome = engine.execute(plan,()->false);
+        assertEquals(PARTIAL,outcome.status());
+        assertEquals(Failure.INTERNAL_ERROR,outcome.failure());
+        assertEquals(List.of(Status.FAILED,Status.TIMEOUT,Status.SUCCESS),
+                runs.history(id).stream().map(Investigations.Recorded::status).toList());
+        assertEquals(1,runs.snapshot(id).items().size());
+    }
+
+    @Test void hungAgentRetainsAdmissionUntilExitAndCannotPublishLateEvidence() throws Exception {
+        var entered = new CountDownLatch(1);
+        var ignoredInterrupt = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var worker = new AtomicReference<Thread>();
+        var agent = agent(Role.COLLECTOR,(req,token)-> {
+            if (req.context().id().equals(id)) {
+                worker.set(Thread.currentThread());
+                entered.countDown();
+                while (release.getCount()>0) {
+                    try { release.await(); } catch (InterruptedException ignored) { ignoredInterrupt.countDown(); }
+                }
+            }
+            return success(req);
+        });
+        var history = new ExecutionHistory(db,new Snapshots(new ObjectMapper().findAndRegisterModules()),codes);
+        var engine = new StagedEngine(runs,new AgentRegistry(List.of(agent)),history,new AgentCapacity(2,1,1));
+        var cancel = new AtomicBoolean();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var task = pool.submit(()->engine.execute(plan(collect),cancel::get));
+            try {
+                await(entered);
+                cancel.set(true);
+                await(ignoredInterrupt);
+                assertEquals(CANCELLED,task.get(3,TimeUnit.SECONDS).status());
+                var other = engine.execute(staged(fresh(context.deadline()),collect),()->false);
+                assertEquals(FAILED,other.status());
+                assertEquals(Failure.BUSY,other.failure());
+            } finally { release.countDown(); }
+        }
+        assertTrue(worker.get().join(Duration.ofSeconds(3)));
+        assertEquals(COMPLETED,engine.execute(staged(fresh(context.deadline()),collect),()->false).status());
+        assertTrue(runs.snapshot(id).items().isEmpty());
+        assertEquals(Status.CANCELLED,runs.history(id).getFirst().status());
+    }
+
+    @Test void investigationDeadlineCancelsSiblingsAndNeverStartsDependentStage() {
+        var deadline = Instant.now().plusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var scope = fresh(deadline);
+        var step = new Step(Role.COLLECTOR,observe,new Budget(deadline,1));
+        var calls = new AtomicInteger();
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            calls.incrementAndGet();
+            return block(req,token);
+        }));
+        var plan = new StagedPlan(request,scope,List.of(new Stage(List.of(step,step)),new Stage(List.of(step))));
+        assertEquals(TIMED_OUT,engine.execute(plan,()->false).status());
+        assertEquals(2,calls.get());
+        assertEquals(2,runs.history(scope.id()).size());
+        assertTrue(runs.history(scope.id()).stream().allMatch(r->r.status()==Status.TIMEOUT));
+    }
+
+    @Test void parallelRenewalAndOwnershipFence() throws Exception {
+        var owner = store(1);
+        var started = new CountDownLatch(2);
+        var exited = new CountDownLatch(2);
+        var engine = engine(owner,agent(Role.COLLECTOR,(req,token)-> {
+            started.countDown();
+            try { return block(req,token); } finally { exited.countDown(); }
+        }));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var task = pool.submit(()->engine.execute(staged(context,collect,collect),()->false));
+            try {
+                await(started);
+                var lease = runs.get(id).leaseUntil();
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4))
+                        .until(()->runs.get(id).leaseUntil().isAfter(lease.plusSeconds(1)));
+                owner.finish(id,CANCELLED,Failure.CANCELLED);
+                assertEquals(CANCELLED,task.get(3,TimeUnit.SECONDS).status());
+                await(exited);
+                assertTrue(runs.history(id).isEmpty());
+            } finally { task.cancel(true); }
+        }
+    }
+
+    @Test void shutdownDrainsWorkersAndClosesAdmission() throws Exception {
+        var entered = new CountDownLatch(2);
+        var exited = new CountDownLatch(2);
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            entered.countDown();
+            try { return block(req,token); } finally { exited.countDown(); }
+        }));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var task = pool.submit(()->engine.execute(staged(context,collect,collect),()->false));
+            try { await(entered); } finally { engine.close(); }
+            assertEquals(CANCELLED,task.get(3,TimeUnit.SECONDS).status());
+            assertEquals(0,exited.getCount());
+            assertThrows(Busy.class,()->engine.execute(plan(collect),()->false));
+            assertTrue(runs.snapshot(id).items().isEmpty());
+        }
+    }
+
+    @Test void waitingForALocalSlotConsumesTheOriginalBudget() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var collector = agent(Role.COLLECTOR,(req,token)-> {
+            calls.incrementAndGet();
+            entered.countDown();
+            await(release);
+            return success(req);
+        });
+        var history = new ExecutionHistory(db,new Snapshots(new ObjectMapper().findAndRegisterModules()),codes);
+        var engine = new StagedEngine(runs,new AgentRegistry(List.of(collector)),history,new AgentCapacity(1,1,1));
+        var deadline = Instant.now().plusMillis(600);
+        var second = new Step(Role.COLLECTOR,observe,new Budget(deadline,1));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var task = pool.submit(()->engine.execute(staged(context,collect,second),()->false));
+            try {
+                await(entered);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(2)).until(()->Instant.now().isAfter(deadline));
+            } finally { release.countDown(); }
+            assertEquals(PARTIAL,task.get(3,TimeUnit.SECONDS).status());
+        }
+        assertEquals(1,calls.get());
+        assertEquals(Status.TIMEOUT,runs.history(id).getLast().status());
+    }
+
+    @Test void callerInterruptIsRestoredAndWorkersAreCancelled() throws Exception {
+        var entered = new CountDownLatch(2);
+        var exited = new CountDownLatch(2);
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            entered.countDown();
+            try { return block(req,token); } finally { exited.countDown(); }
+        }));
+        var restored = new AtomicBoolean();
+        var caller = Thread.startVirtualThread(()-> {
+            engine.execute(staged(context,collect,collect),()->false);
+            restored.set(Thread.currentThread().isInterrupted());
+        });
+        try { await(entered); } finally { caller.interrupt(); }
+        assertTrue(caller.join(Duration.ofSeconds(4)));
+        await(exited);
+        assertTrue(restored.get());
+        assertEquals(CANCELLED,runs.get(id).status());
+        assertTrue(runs.history(id).stream().allMatch(r->r.status()==Status.CANCELLED));
+    }
+
+    @Test void collidingSiblingIdsAreResolvedInDeclaredOrder() {
+        var evidenceId = UUID.randomUUID();
+        var secondReady = new CountDownLatch(1);
+        var engine = engine(runs,agent(Role.COLLECTOR,(req,token)-> {
+            int index = req.budget().maxOutputs();
+            var p = new Evidence.Provenance(req.attempt(),service,"observe",now,now);
+            var value = new Evidence.Measurement(BigDecimal.valueOf(index),"items");
+            var item = new Evidence(evidenceId,p,"count",value);
+            if (index==1) await(secondReady); else secondReady.countDown();
+            return new Result(req,Status.SUCCESS,Failure.NONE,Duration.ZERO,List.of(item));
+        }));
+        var first = new Step(Role.COLLECTOR,observe,new Budget(context.deadline(),1));
+        var outcome = engine.execute(staged(context,first,collect),()->false);
+        assertEquals(PARTIAL,outcome.status());
+        assertEquals(Failure.INVALID_OUTPUT,outcome.failure());
+        assertEquals(new Evidence.Measurement(BigDecimal.ONE,"items"),runs.snapshot(id).items().get(evidenceId).value());
+        assertEquals(Failure.INVALID_OUTPUT,runs.history(id).getLast().failure());
+    }
+}

@@ -8,6 +8,7 @@ class ArchitectureTest {
         var modules = ApplicationModules.of(OpsirraApplication.class);
         modules.getModuleByName("ai").orElseThrow();
         modules.getModuleByName("database").orElseThrow();
+        modules.getModuleByName("investigation").orElseThrow();
         modules.verify();
     }
 }

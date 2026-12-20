@@ -9,6 +9,105 @@
 - Phase 03-B.1-B.4: Universal database hub and PostgreSQL.
 - Phase 03-B.5: MySQL 8.4 diagnostics adapter.
 - Phase 03-B.6: Live database integration and outage isolation validation.
+- Phase 03-C.1: Immutable multi-agent investigation contracts and module boundaries.
+- Phase 03-C.2: Durable investigation lifecycle and bounded execution history.
+- Phase 03-C.3: Spring agent registry and deterministic sequential investigation engine.
+- Phase 03-C.4: Immutable shared evidence snapshots and deterministic aggregation.
+- Phase 03-C.5: Bounded parallel stages and independent failure isolation.
+- Phase 03-C.6: Synthetic end-to-end investigation validated on isolated PostgreSQL 17.
+
+- Phase 03-C: Full regression, live V6 deployment and validation completed.
+
+## Phase 03-C final validation
+
+Date: 2026-12-20
+
+- Java backend: 130 tests passed.
+- Python AI proxy: 8 tests passed.
+- Total: 138 tests passed, zero failures, errors or skips.
+- Maven offline clean verify: SUCCESS.
+- Spring Modulith architecture verification: PASS.
+- Synthetic end-to-end investigation: PASS.
+- Live Flyway V5 to V6 migration: PASS.
+- Live investigation tables and runtime privileges: PASS.
+- Live observability regression: PASS.
+- Live monitoring and incident lifecycle: PASS.
+- Investigation tables empty before first production use.
+- Runtime execution INSERT allowed; evidence UPDATE denied.
+- Core health: UP.
+- Live interruption scenarios not repeated.
+- Production agent registry remains empty.
+
+## Phase 03-C.6 validation
+
+Only `InvestigationPersistenceTest#partialInvestigationEndToEnd` ran (1 passed, both probes unset).
+Three parallel collectors returned SUCCESS, PARTIAL and FAILED. The subsequent reasoner
+cited both retained observations. A fresh store confirmed provenance, four attempts,
+a released lease and final PARTIAL / UNAVAILABLE. No production changes or live migration.
+
+### Controlled V6 check after separate deployment approval
+
+1. Confirm healthy V5, preserve the Core image and verify a fresh database backup.
+   Keep both probes off. Allow only the approved Core release to migrate through Flyway.
+2. From the repository root run these read-only checks after migration.
+
+```sh
+curl -fsS http://127.0.0.1:8080/actuator/health
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml exec -T db psql -X -v ON_ERROR_STOP=1 -U opsirra -d opsirra <<'SQL'
+BEGIN READ ONLY;
+SELECT version, success FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 1;
+SELECT count(*) FROM investigation;
+SELECT count(*) FROM investigation_execution;
+SELECT count(*) FROM investigation_evidence;
+SELECT has_table_privilege('opsirra_app','investigation_execution','INSERT'),
+       has_table_privilege('opsirra_app','investigation_evidence','UPDATE');
+COMMIT;
+SQL
+```
+
+3. Require UP, successful V6, three zero counts before first use and privileges true/false.
+   Stop on mismatch and retain logs. Do not seed live incidents or run synthetic agents in Core.
+
+## Phase 03-C.5 targeted validation
+
+- 54 passed, zero errors, failures or skips. The run included 35 PostgreSQL lifecycle and
+  execution tests, 9 snapshot tests, 6 contract tests, 3 registry tests and 1 architecture test.
+- Existing plans remain sequential. Explicit stages share an immutable snapshot and commit
+  outcomes in declared order. Defaults per instance are 2 investigations, 3 active agents
+  per investigation and 4 active agents globally.
+- Cancellation cannot force an uncooperative in-process worker to exit. It retains capacity
+  until its task exits. Shutdown stops admission and waits up to five seconds for draining.
+- Synthetic agents and isolated PostgreSQL only. No new migration. V6 is still undeployed.
+  Both deployment probe overrides were removed for the targeted run. Full baseline remains 84.
+
+## Phase 03-C.4 targeted validation
+
+- 44 passed, zero failures, errors or skips. The run covered 9 snapshot tests,
+  25 persistence and execution tests, 6 contracts, 3 registry tests and 1 architecture test.
+- Sequential agents receive prior committed observations. Reconstruction uses V6 history.
+  The view allows 100 items, 2 KiB per observation and 64 KiB total, with explicit omissions.
+- Targeted run only, with both deployment probe variables unset. V6 remains undeployed.
+  The previous full regression baseline remains 84.
+
+## Phase 03-C.3 targeted validation
+
+- 33 tests passed with no skips, errors or failures. These cover 3 registry tests, 23 PostgreSQL persistence and execution tests, 6 contract tests and 1 architecture test.
+- The engine renews active leases, isolates individual agent failures and fences duplicate execution. Recovery remains explicit.
+- Test agents only. Production discovery remains empty. No automatic dispatch, live migration or deployment. The 84-test baseline was not rerun.
+
+## Phase 03-C.2 targeted validation
+
+- 11 isolated PostgreSQL persistence tests, 6 contract tests and 1 architecture test passed.
+- Zero failures, errors or skips. The previous 84-test full baseline remains separate.
+- Flyway V6 verified from V5 in a disposable fixture only. Live Core remains on V5.
+- Recovery is explicit after lease expiry. No automatic renewal, incident dispatch or replay.
+- History appends require reviewed storage codes. See the orchestration reference.
+
+## Phase 03-C.1 targeted validation
+
+Six investigation contract tests and one Spring Modulith architecture test passed.
+Zero failures, errors or skips. The full suite was not rerun. The 84-test baseline
+below is from Phase 03-B. No agent, registry, executor or deployment was added.
 
 ## Architecture
 
@@ -20,7 +119,7 @@
 - Spring AI with native Ollama over a secured Unix socket.
 - Extensible database diagnostics with provider-specific adapters.
 
-## Validation baseline
+## Historical Phase 03-B validation baseline
 
 Date: 2026-12-20
 
@@ -58,8 +157,13 @@ MySQL outage:
 
 ## Current deployment
 
-- Core image: opsirra-core:database-b6.
-- Database schema: V5.
+- Core image: opsirra-core:orchestration-c.
+- Database schema: V6.
+- Previous image preserved: opsirra-core:before-v6.
+- Deployment requires docker-compose.investigation.yml after
+  the base, AI and database Compose files.
+- Pre-V6 database backup created and archive listing verified.
+- Backup restoration has not been tested.
 - AI enabled: true.
 - AI probe: false.
 - Database diagnostics enabled: false.
@@ -120,7 +224,14 @@ MySQL outage:
 - Diagnostic fixture certificates require renewal.
 - Automated tests must run without exported deployment
   probe environment variables.
-- No autonomous agents implemented yet.
+- No production evidence or reasoning agents implemented yet.
+- Live interruption scenarios were not repeated after V6.
+- Deployment commands omitting the investigation override
+  may select an older Core image.
+- Cancellation of uncooperative in-process agents is cooperative;
+  capacity remains occupied until the worker exits.
+- Parallel execution limits are process-local.
+- Real AI diagnosis quality has not yet been validated.
 
 ## Development workflow
 
@@ -134,7 +245,6 @@ MySQL outage:
 
 ## Next phases
 
-- Phase 03-C: Multi-agent orchestration.
 - Phase 03-D: Evidence agents.
 - Phase 03-E: Reasoning agents.
 - Phase 03-F: End-to-end investigation.
@@ -143,4 +253,5 @@ MySQL outage:
 
 ## Architecture reference
 
-docs/PHASE_03_B_DATABASE_HUB.md
+- docs/PHASE_03_B_DATABASE_HUB.md
+- docs/PHASE_03_C_ORCHESTRATION.md
