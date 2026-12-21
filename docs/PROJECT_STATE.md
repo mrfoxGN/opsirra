@@ -18,6 +18,24 @@
 
 - Phase 03-C: Full regression, live V6 deployment and validation completed.
 
+- Phase 03-D: Real evidence collectors implemented and live validated.
+
+## Phase 03-D final validation
+
+Date: 2026-12-21
+
+- Java regression: 158/158 passed.
+- Metrics, Logs and Database collectors operational.
+- Prometheus, Loki, PostgreSQL and MySQL validated.
+- Live investigation: 33 persisted evidence items.
+- PostgreSQL outage isolation and recovery: PASS.
+- Monitoring and incident lifecycle regression: PASS.
+- Production evidence policies validated.
+- Python proxy tests not repeated.
+- Investigation probe disabled.
+- Temporary database bindings disabled.
+- Implementation commit: a11c23d.
+
 ## Phase 03-C final validation
 
 Date: 2026-12-20
@@ -157,11 +175,12 @@ MySQL outage:
 
 ## Current deployment
 
-- Core image: opsirra-core:orchestration-c.
+- Core image: opsirra-core:collectors-d.
 - Database schema: V6.
 - Previous image preserved: opsirra-core:before-v6.
-- Deployment requires docker-compose.investigation.yml after
-  the base, AI and database Compose files.
+- Deployment requires docker-compose.investigation.yml followed by
+  docker-compose.collectors.yml after the base, AI and database files.
+- Collector rollback image: opsirra-core:before-collectors-d.
 - Pre-V6 database backup created and archive listing verified.
 - Backup restoration has not been tested.
 - AI enabled: true.
@@ -171,7 +190,7 @@ MySQL outage:
 - Original eight containers running.
 - Diagnostic fixtures stopped.
 - Core health: UP.
-- Internal disk available: approximately 17 GB.
+- Internal disk available: approximately 16 GB.
 
 ## AI runtime
 
@@ -217,17 +236,17 @@ MySQL outage:
 
 - MySQL post-outage recovery probe output not confirmed.
 - Backup restoration and schema rollback not tested.
-- Observability functionality during database-specific
-  outages not independently exercised.
-- Live service-to-database binding not yet exercised.
+- Metrics and logs collection validated during PostgreSQL outage.
+- Live synthetic service-to-database bindings validated and disabled.
 - Loki smoke test may require fresh application traffic.
 - Diagnostic fixture certificates require renewal.
 - Automated tests must run without exported deployment
   probe environment variables.
-- No production evidence or reasoning agents implemented yet.
+- Deterministic evidence collectors implemented; AI reasoning agents pending.
 - Live interruption scenarios were not repeated after V6.
-- Deployment commands omitting the investigation override
-  may select an older Core image.
+- Deployment commands omitting the collectors override may select
+  an older Core image. The historical B.6 deployment script must
+  not recreate Core without updated image selection.
 - Cancellation of uncooperative in-process agents is cooperative;
   capacity remains occupied until the worker exits.
 - Parallel execution limits are process-local.
@@ -245,8 +264,7 @@ MySQL outage:
 
 ## Next phases
 
-- Phase 03-D: Evidence agents.
-- Phase 03-E: Reasoning agents.
+- Phase 03-E: Intelligent AI agents and bounded reasoning loops.
 - Phase 03-F: End-to-end investigation.
 - Phase 03-G: Stabilization.
 - Phase 04: GitHub and source code intelligence.
@@ -255,3 +273,4 @@ MySQL outage:
 
 - docs/PHASE_03_B_DATABASE_HUB.md
 - docs/PHASE_03_C_ORCHESTRATION.md
+- docs/PHASE_03_D_COLLECTORS.md
