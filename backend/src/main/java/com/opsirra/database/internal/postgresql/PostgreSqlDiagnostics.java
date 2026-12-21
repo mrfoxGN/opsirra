@@ -1,6 +1,7 @@
 package com.opsirra.database.internal.postgresql;
 
 import com.opsirra.database.ProviderId;
+import com.opsirra.database.DatabaseOperations;
 import com.opsirra.database.internal.*;
 import java.nio.file.Path;
 import java.sql.*;
@@ -16,7 +17,9 @@ import static com.opsirra.database.DatabaseDiagnostics.Status.*;
 
 @Component
 @EnableConfigurationProperties(PostgresProfiles.class)
-final class PostgreSqlDiagnostics implements DiagnosticsPort {
+final class PostgreSqlDiagnostics implements DiagnosticsPort, DatabaseOperations {
+    public List<Definition> definitions() { return PostgresOperations.definitions(); }
+
     private static final Descriptor DESCRIPTOR = new Descriptor(new ProviderId("postgresql"),
             Set.of(Category.RELATIONAL), EnumSet.of(CONNECTIVITY, AVAILABILITY, ACTIVE_CONNECTIONS,
                     CONNECTION_SATURATION, SLOW_OPERATIONS, LOCK_CONTENTION, DEADLOCKS,

@@ -1,6 +1,18 @@
 package com.opsirra.investigation.internal;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.opsirra.database.DatabaseCatalog;
+import com.opsirra.database.DatabaseDiagnostics;
+import com.opsirra.database.DatabaseOperations;
+import com.opsirra.database.ProviderId;
+import com.opsirra.integration.Observability;
+import com.opsirra.registry.Mapping;
+import com.opsirra.registry.RegistryService;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.ClassPathBeanDefinitionScanner;
+import org.springframework.core.type.filter.AssignableTypeFilter;
+import static org.mockito.Mockito.*;
+
 import com.opsirra.investigation.*;
 import com.opsirra.investigation.Execution.*;
 import com.opsirra.investigation.Investigation.Id;
@@ -497,6 +509,282 @@ class InvestigationPersistenceTest {
         } catch (InterruptedException e) {
             throw new AssertionError(e);
         }
+    }
+
+    private final class CollectorFixture {
+        final UUID metrics = UUID.randomUUID(), logs = UUID.randomUUID(), target = UUID.randomUUID();
+        final UUID observation = UUID.randomUUID();
+        final ProviderId provider = new ProviderId("postgresql");
+        final Observability hub = mock(Observability.class);
+        final DatabaseDiagnostics diagnostics = mock(DatabaseDiagnostics.class);
+        final DatabaseCatalog catalog = mock(DatabaseCatalog.class);
+        final RegistryService registry = mock(RegistryService.class);
+        final Observability.Selection selection = new Observability.Selection("shop","lab");
+        CollectorFixture(int participants) {
+            var barrier = new CountDownLatch(participants);
+            when(registry.get(service)).thenReturn(new Mapping(service,"shop","lab",metrics,logs,selection,selection,
+                    Observability.Verification.VERIFIED));
+            when(hub.raw(metrics,selection,Observability.Signal.UP,60,now)).thenAnswer(call -> {
+                barrier.countDown();
+                await(barrier);
+                return List.of(sample("up",1,1), sample("up",1,0,"two","500"), sample("up",1,0,"three","500"));
+            });
+            when(hub.raw(metrics,selection,Observability.Signal.HTTP,60,now)).thenReturn(List.of(
+                    sample("http_server_requests_seconds_count",59,0),
+                    sample("http_server_requests_seconds_count",45,1),
+                    sample("http_server_requests_seconds_count",30,2),
+                    sample("http_server_requests_seconds_count",15,3),
+                    sample("http_server_requests_seconds_count",1,4),
+                    sample("http_server_requests_seconds_count",59,0,"one","200"),
+                    sample("http_server_requests_seconds_count",45,2,"one","200"),
+                    sample("http_server_requests_seconds_count",30,4,"one","200"),
+                    sample("http_server_requests_seconds_count",15,6,"one","200"),
+                    sample("http_server_requests_seconds_count",1,8,"one","200")));
+            when(hub.logs(logs,selection,context.windowStart(),now)).thenAnswer(call -> {
+                barrier.countDown();
+                await(barrier);
+                return List.of(new Observability.Entry(now.minusSeconds(2),"WARN private message",logs,selection));
+            });
+            var bound = new DatabaseCatalog.Target(target,"shop","lab",provider,true,2);
+            when(catalog.forService(service)).thenReturn(List.of(new DatabaseCatalog.Binding(bound,
+                    DatabaseCatalog.Relationship.PRIMARY_STORE,true)));
+            when(diagnostics.providers()).thenReturn(List.of(new DatabaseDiagnostics.Descriptor(provider,
+                    Set.of(DatabaseDiagnostics.Category.RELATIONAL),Set.of(DatabaseDiagnostics.Capability.CONNECTIVITY))));
+            when(diagnostics.diagnose(any())).thenAnswer(call -> {
+                barrier.countDown();
+                await(barrier);
+                DatabaseDiagnostics.Request q = call.getArgument(0);
+                var check = DatabaseDiagnostics.Capability.CONNECTIVITY;
+                var status = DatabaseDiagnostics.Status.SUCCESS;
+                var reason = DatabaseDiagnostics.Reason.NONE;
+                var at = now.plusMillis(1);
+                var p = new DatabaseDiagnostics.Provenance(observation,q.requestId(),target,provider,2,check,
+                        "pg.identity",DatabaseDiagnostics.Scope.DATABASE,at,null,null,"1");
+                var state = new DatabaseDiagnostics.State(DatabaseDiagnostics.StateCode.REACHABLE);
+                var finding = new DatabaseDiagnostics.Finding(new DatabaseDiagnostics.Assessment(check,status,reason,at),
+                        List.of(new DatabaseDiagnostics.Evidence(p,state)));
+                return new DatabaseDiagnostics.Result(q.requestId(),q.correlationId(),service,target,provider,status,
+                        reason,now,at,Duration.ofMillis(1),List.of(finding));
+            });
+        }
+
+        Observability.Sample sample(String name, int age, int value) {
+            return sample(name,age,value,"one","500");
+        }
+
+        Observability.Sample sample(String name, int age, int value, String instance, String status) {
+            return new Observability.Sample(Map.of("__name__",name,"job","shop","instance",instance,"status",status,
+                    "service","shop","environment","lab"),now.minusSeconds(age),Integer.toString(value),metrics,selection);
+        }
+
+        AnnotationConfigApplicationContext application() {
+            var spring = new AnnotationConfigApplicationContext();
+            org.springframework.test.context.support.TestPropertySourceUtils.addPropertiesFilesToEnvironment(
+                    spring, "classpath:application.properties");
+            var beans = spring.getBeanFactory();
+            beans.setConversionService(new org.springframework.core.convert.support.DefaultConversionService());
+            beans.registerSingleton("registryService",registry);
+            beans.registerSingleton("observability",hub);
+            beans.registerSingleton("databaseCatalog",catalog);
+            beans.registerSingleton("databaseDiagnostics",diagnostics);
+            beans.registerSingleton("jdbcClient",db);
+            beans.registerSingleton("snapshots",new Snapshots(new ObjectMapper().findAndRegisterModules()));
+            spring.scan("com.opsirra.collectors");
+            var adapters = new ClassPathBeanDefinitionScanner(spring, false);
+            adapters.addIncludeFilter(new AssignableTypeFilter(DatabaseOperations.class));
+            adapters.scan(DatabaseOperations.class.getPackageName());
+            spring.register(AgentRegistry.class, ExecutionHistory.class);
+            spring.refresh();
+            return spring;
+        }
+
+        InvestigationStore execute(int limit, Instant databaseDeadline, Investigations.Status expected, Failure failure) {
+            try (var spring = application()) {
+                var history = spring.getBean(ExecutionHistory.class);
+                var store = new InvestigationStore(db,tx,history,60);
+                try (var engine = new StagedEngine(store,spring.getBean(AgentRegistry.class),history,new AgentCapacity(2,3,4))) {
+                    var steps = new ArrayList<Step>();
+                    for (var name : List.of("metrics","logs","database")) {
+                        var capability = new Capability(name);
+                        assertEquals(List.of(name),engine.candidates(Role.COLLECTOR,capability).stream()
+                                .map(m -> m.id().value()).toList());
+                        var deadline = name.equals("database") ? databaseDeadline : context.deadline();
+                        steps.add(new Step(Role.COLLECTOR,capability,new Budget(deadline,limit)));
+                    }
+                    var plan = new StagedPlan(request,context,List.of(new Stage(steps)));
+                    var outcome = engine.execute(plan,()->false);
+                    assertEquals(expected,outcome.status());
+                    assertEquals(failure,outcome.failure());
+                    var reopened = new InvestigationStore(db,tx,history,60);
+                    assertEquals(outcome,reopened.get(id));
+                    assertEquals(store.snapshot(id),reopened.snapshot(id));
+                    return reopened;
+                }
+            }
+        }
+    }
+
+    @Test void collectorsDiscoverRunInParallelAndPersistSharedEvidence() {
+        var fixture = new CollectorFixture(3);
+        var reopened = fixture.execute(6,context.deadline(),COMPLETED,Failure.NONE);
+        var records = reopened.history(id);
+        var snapshot = reopened.snapshot(id);
+        assertEquals(12,snapshot.items().size());
+        assertFalse(snapshot.truncated());
+        assertEquals(List.of(6,5,1),records.stream().map(r -> r.evidence().size()).toList());
+        var sources = Map.of("metrics",fixture.metrics,"logs",fixture.logs,"database",fixture.target);
+        for (var record : records) {
+            assertEquals(Status.SUCCESS,record.status());
+            for (var item : record.evidence()) {
+                assertEquals(item,snapshot.items().get(item.id()));
+                var p = item.provenance();
+                assertEquals(record.attempt(),p.producer());
+                assertEquals(sources.get(record.attempt().agent().id().value()),p.sourceId());
+                assertEquals(item.id().equals(fixture.observation) ? now.plusMillis(1) : now,p.observedAt());
+            }
+        }
+        var ratios = records.getFirst().evidence().stream().filter(e -> e.key().endsWith("_ratio")).toList();
+        assertEquals(2, ratios.size());
+        for (var ratio : ratios)
+            assertEquals(new Evidence.Measurement(new BigDecimal("0.333333333333"), "ratio"),ratio.value());
+        var database = snapshot.items().get(fixture.observation);
+        assertEquals(now.plusMillis(1),database.provenance().collectedAt());
+        assertEquals("postgresql.CONNECTIVITY.DATABASE.pg.identity.r2",database.provenance().operation());
+        assertEquals(new Evidence.State("REACHABLE"),database.value());
+        assertFalse(records.toString().contains("private message"));
+    }
+
+    @Test void collectorsPersistMySqlAtMaximumRevision() {
+        var fixture = new CollectorFixture(0);
+        var mysql = new ProviderId("mysql");
+        var target = new DatabaseCatalog.Target(fixture.target,"shop","lab",mysql,true,Long.MAX_VALUE);
+        when(fixture.catalog.forService(service)).thenReturn(List.of(new DatabaseCatalog.Binding(target,
+                DatabaseCatalog.Relationship.PRIMARY_STORE,true)));
+        var connectivity = DatabaseDiagnostics.Capability.CONNECTIVITY;
+        var saturation = DatabaseDiagnostics.Capability.CONNECTION_SATURATION;
+        when(fixture.diagnostics.providers()).thenReturn(List.of(new DatabaseDiagnostics.Descriptor(mysql,
+                Set.of(DatabaseDiagnostics.Category.RELATIONAL),Set.of(connectivity,saturation))));
+        doAnswer(call -> {
+            DatabaseDiagnostics.Request query = call.getArgument(0);
+            var findings = new ArrayList<DatabaseDiagnostics.Finding>();
+            var status = DatabaseDiagnostics.Status.SUCCESS;
+            var reason = DatabaseDiagnostics.Reason.NONE;
+            for (var capability : List.of(connectivity,saturation)) {
+                boolean identity = capability == connectivity;
+                var provenance = new DatabaseDiagnostics.Provenance(UUID.randomUUID(),query.requestId(),target.id(),
+                        mysql,target.revision(),capability,identity ? "mysql.identity" : "mysql.global_status",
+                        DatabaseDiagnostics.Scope.INSTANCE,now,null,null,"1");
+                DatabaseDiagnostics.Observation value = identity
+                        ? new DatabaseDiagnostics.State(DatabaseDiagnostics.StateCode.REACHABLE)
+                        : new DatabaseDiagnostics.Measurement("mysql.utilization",new BigDecimal("0.375"),
+                                DatabaseDiagnostics.Kind.RATIO,DatabaseDiagnostics.Unit.FRACTION);
+                findings.add(new DatabaseDiagnostics.Finding(new DatabaseDiagnostics.Assessment(capability,status,reason,now),
+                        List.of(new DatabaseDiagnostics.Evidence(provenance,value))));
+            }
+            return new DatabaseDiagnostics.Result(query.requestId(),query.correlationId(),service,target.id(),mysql,
+                    status,reason,now,now,Duration.ZERO,findings);
+        }).when(fixture.diagnostics).diagnose(any());
+        var stored = fixture.execute(6,context.deadline(),COMPLETED,Failure.NONE).history(id).getLast().evidence();
+        assertEquals(2,stored.size());
+        var item = stored.getLast();
+        assertEquals(fixture.target,item.provenance().sourceId());
+        assertEquals("mysql.CONNECTION_SATURATION.INSTANCE.mysql.global_status.r" + Long.toString(Long.MAX_VALUE,36),
+                item.provenance().operation());
+        assertEquals(new Evidence.Measurement(new BigDecimal("0.375"),"RATIO.FRACTION"),item.value());
+    }
+
+    private Attempt collectorAttempt(AgentRegistry registry, String name) {
+        var capability = new Capability(name);
+        var metadata = registry.matching(Role.COLLECTOR,capability).getFirst().metadata();
+        return new Attempt(UUID.randomUUID(),id,metadata,capability);
+    }
+
+    private Evidence observation(Attempt producer, String operation, String key, Evidence.Value value) {
+        var provenance = new Evidence.Provenance(producer,service,operation,now,now);
+        return new Evidence(UUID.randomUUID(),provenance,key,value);
+    }
+
+    @Test void collectorsApproveOnlyCanonicalTrustedDatabaseOperations() {
+        try (var spring = new CollectorFixture(0).application()) {
+            var history = spring.getBean(ExecutionHistory.class);
+            var database = collectorAttempt(spring.getBean(AgentRegistry.class),"database");
+            var base = "postgresql.DEADLOCKS.DATABASE.pg.deadlocks";
+            var count = new Evidence.Measurement(BigDecimal.TEN,"COUNTER.COUNT");
+            var key = "postgresql.deadlocks.total";
+            for (long revision : List.of(1L,2L,36L,Long.MAX_VALUE)) {
+                var op = base + ".r" + Long.toString(revision,36);
+                history.validate(observation(database,op,key,count));
+                history.validate(observation(database,op,"database.stats_reset",
+                        new Evidence.Measurement(BigDecimal.ONE,"epoch_seconds")));
+            }
+            for (String bad : List.of(base,base+".r",base+".r0",base+".r01",base+".rA",base+".r-1",
+                    base+".rzzzzzzzzzzzzz",base+".r1.r1","postgresql.h"+"a".repeat(23)+".r1",
+                    "postgresql.h"+"b".repeat(38),"postgresql.DEADLOCKS.DATABASE.pg.fake.r1",
+                    "postgresql.DEADLOCKS.INSTANCE.pg.deadlocks.r1","mysql.DEADLOCKS.DATABASE.pg.deadlocks.r1",
+                    "postgresql.ACTIVE_CONNECTIONS.DATABASE.pg.deadlocks.r1"))
+                assertThrows(IllegalArgumentException.class,()->history.validate(observation(database,bad,key,count)));
+            assertThrows(IllegalArgumentException.class,()->history.validate(observation(database,base+".r1",
+                    "mysql.deadlock_errors",count)));
+            assertThrows(IllegalArgumentException.class,()->history.validate(observation(database,base+".r1",key,
+                    new Evidence.Measurement(BigDecimal.ONE,"GAUGE.COUNT"))));
+            assertThrows(IllegalArgumentException.class,()->history.validate(observation(database,
+                    "mysql.CONNECTIVITY.INSTANCE.mysql.identity.r1","database.state",new Evidence.State("PRIMARY"))));
+            assertThrows(IllegalArgumentException.class,()->history.validate(observation(database,
+                    "mysql.DEADLOCKS.INSTANCE.mysql.error_summary.r1","database.stats_reset",
+                    new Evidence.Measurement(BigDecimal.ONE,"epoch_seconds"))));
+        }
+    }
+
+    @Test void collectorsRejectUnapprovedMetadataFieldsAndNumericOverflow() {
+        try (var spring = new CollectorFixture(0).application()) {
+            var history = spring.getBean(ExecutionHistory.class);
+            var registry = spring.getBean(AgentRegistry.class);
+            var metrics = collectorAttempt(registry,"metrics");
+            var logs = collectorAttempt(registry,"logs");
+            var agent = metrics.agent();
+            for (var invalid : List.of(new Metadata(agent.id(),"2",Role.COLLECTOR,agent.capabilities()),
+                    new Metadata(agent.id(),"1",Role.REASONER,agent.capabilities()),
+                    new Metadata(agent.id(),"1",Role.COLLECTOR,Set.of(logs.capability())),
+                    new Metadata(new InvestigationAgent.Id("unknown"),"1",Role.COLLECTOR,agent.capabilities())))
+                assertThrows(IllegalArgumentException.class,()->history.validate(new Attempt(UUID.randomUUID(),id,
+                        invalid,invalid.capabilities().iterator().next())));
+            history.validate(observation(logs,"logs","log_sample",new Evidence.State("POSSIBLY_TRUNCATED")));
+            var count = new Evidence.Measurement(BigDecimal.ONE,"count");
+            for (var bad : List.of(observation(logs,"logs","log_sample",new Evidence.State("REACHABLE")),
+                    observation(logs,"logs","unknown",count),observation(logs,"UP","target_count",count),
+                    observation(metrics,"UP","request_count",count),observation(metrics,"UP","availability_ratio",count),
+                    observation(metrics,"HTTP","error_ratio",new Evidence.Measurement(BigDecimal.ONE,"unapproved")),
+                    observation(metrics,"UP","target_count",new Evidence.Measurement(BigDecimal.TEN.pow(38),"count")),
+                    observation(metrics,"UP","target_count",new Evidence.Measurement(new BigDecimal("1E+3"),"count")),
+                    observation(metrics,"HTTP","error_ratio",new Evidence.Measurement(new BigDecimal("1E-13"),"ratio"))))
+                assertThrows(IllegalArgumentException.class,()->history.validate(bad));
+        }
+    }
+
+    @Test void collectorsKeepIndependentEvidenceAcrossProviderFailures() {
+        var fixture = new CollectorFixture(2);
+        doThrow(new IllegalStateException("private provider error")).when(fixture.hub)
+                .raw(fixture.metrics,fixture.selection,Observability.Signal.HTTP,60,now);
+        doThrow(new IllegalStateException("private provider error")).when(fixture.diagnostics).diagnose(any());
+        var reopened = fixture.execute(6,context.deadline(),PARTIAL,Failure.UNAVAILABLE);
+        var records = reopened.history(id);
+        assertEquals(List.of(Status.PARTIAL,Status.SUCCESS,Status.FAILED),
+                records.stream().map(Investigations.Recorded::status).toList());
+        assertEquals(List.of(3,5,0),records.stream().map(r -> r.evidence().size()).toList());
+        assertEquals(8,reopened.snapshot(id).items().size());
+        assertFalse(records.toString().contains("private provider error"));
+    }
+
+    @Test void collectorsRespectStepBudgetsAndExpiredDeadlines() {
+        var fixture = new CollectorFixture(2);
+        var reopened = fixture.execute(1,now.minusSeconds(1),PARTIAL,Failure.LIMIT);
+        var records = reopened.history(id);
+        assertEquals(List.of(Status.PARTIAL,Status.PARTIAL,Status.TIMEOUT),
+                records.stream().map(Investigations.Recorded::status).toList());
+        assertEquals(List.of(Failure.LIMIT,Failure.LIMIT,Failure.DEADLINE),
+                records.stream().map(Investigations.Recorded::failure).toList());
+        assertEquals(2,reopened.snapshot(id).items().size());
+        verify(fixture.diagnostics,never()).diagnose(any());
     }
 
     @Test void partialInvestigationEndToEnd() {

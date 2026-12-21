@@ -1,13 +1,13 @@
 package com.opsirra.monitoring;
 
 import com.opsirra.incident.Evidence;
+import com.opsirra.integration.MetricSummary;
 import com.opsirra.integration.Observability;
 import com.opsirra.integration.Observability.*;
 import com.opsirra.registry.Mapping;
 import com.opsirra.monitoring.Rule.*;
 import java.time.Instant;
-import java.util.*;
-import java.util.stream.Collectors;
+import java.util.List;
 import org.springframework.stereotype.Component;
 import static com.opsirra.monitoring.Rule.Outcome.*;
 
@@ -33,66 +33,19 @@ record Detector(Observability hub) {
     }
 
     static Reading classify(Config c, Mapping mapping, Instant at, List<Sample> samples) {
-        if (samples.isEmpty()) return Reading.unknown("NO_SERIES");
-        var series = samples.stream().collect(Collectors.groupingBy(Sample::labels));
-        var start = at.minusSeconds(c.windowSeconds());
         boolean http = c.type() == Type.HTTP_5XX_RATE;
-        long total = 0, errors = 0;
-        int up = 0;
-        var targets = new HashSet<List<String>>();
-        var coverage = new HashMap<List<String>, List<Instant>>();
-        for (var entry : series.entrySet()) {
-            var labels = entry.getKey();
-            var points = entry.getValue();
-            var selector = mapping.metricsSelector();
-            String status = labels.getOrDefault("status", "");
-            String instance = labels.getOrDefault("instance", "");
-            String job = labels.getOrDefault("job", "");
-            if (job.isBlank() || instance.isBlank() || http && !status.matches("[1-5][0-9]{2}")
-                    || !selector.service().equals(labels.get(selector.serviceLabel()))
-                    || !selector.environment().equals(labels.get(selector.environmentLabel()))
-                    || !(http ? "http_server_requests_seconds_count" : "up").equals(labels.get("__name__")))
-                return Reading.unknown("INVALID_LABELS");
-            if (!targets.add(List.of(job, instance)) && !http) return Reading.unknown("DUPLICATE_TARGET");
-            if (http) {
-                var times = points.stream().map(Sample::time).toList();
-                var other = coverage.putIfAbsent(List.of(job, instance), times);
-                if (other != null && !other.equals(times)) return Reading.unknown("INCOMPLETE_SERIES");
-            }
-            Instant previous = null;
-            long last = 0;
-            for (var point : points) {
-                if (!mapping.metricsId().equals(point.sourceId()) || !selector.equals(point.selection()))
-                    return Reading.unknown("IDENTITY_MISMATCH");
-                Instant time = point.time();
-                if (time.isBefore(start) || time.isAfter(at) || previous != null && !time.isAfter(previous))
-                    return Reading.unknown("INVALID_TIME");
-                if (http && time.isAfter((previous == null ? start : previous).plusSeconds(16)))
-                    return Reading.unknown("SPARSE");
-                if (point.value().endsWith("Inf")) return Reading.unknown("INVALID_VALUE");
-                double value = Double.parseDouble(point.value());
-                if (!(value >= 0 && value <= (http ? 9007199254740991L : 1)) || value != Math.rint(value))
-                    return Reading.unknown("INVALID_VALUE");
-                long count = (long)value;
-                if (previous != null && http) {
-                    long delta = count >= last ? count-last : count;
-                    total = Math.addExact(total, delta);
-                    if (status.startsWith("5")) errors = Math.addExact(errors, delta);
-                }
-                previous = time;
-                last = count;
-            }
-            if (previous.isBefore(at.minusSeconds(16))) return Reading.unknown("STALE");
-            if (http && (points.size() < 3 || previous.isBefore(points.getFirst().time().plusSeconds(c.windowSeconds()/2))))
-                return Reading.unknown("SPARSE");
-            if (!http) up += (int)last;
-        }
-        Double rate = total == 0 ? null : (double)errors/total;
+        var summary = MetricSummary.calculate(mapping.metricsId(), mapping.metricsSelector(),
+                http ? Signal.HTTP : Signal.UP, c.windowSeconds(), at, samples);
+        if (summary.problem() != null) return Reading.unknown(summary.problem());
+        var start = at.minusSeconds(c.windowSeconds());
+        long total = summary.requests(), errors = summary.errors();
+        int up = summary.available();
+        Double rate = summary.errorRatio();
         var evidence = new Evidence(mapping.metricsId(), start, at, c.windowSeconds(), total, errors,
-                rate, c.openingThreshold(), c.recoveryThreshold(), targets.size(), up);
+                rate, c.openingThreshold(), c.recoveryThreshold(), summary.targets(), up);
         if (!http) {
             if (up == 0) return new Reading(VIOLATING, "ALL_DOWN", evidence);
-            if (up < targets.size()) return new Reading(NEUTRAL, "PARTIAL_LOSS", evidence);
+            if (up < summary.targets()) return new Reading(NEUTRAL, "PARTIAL_LOSS", evidence);
             return new Reading(HEALTHY, "ALL_UP", evidence);
         }
         if (total < c.minimumRequests()) return new Reading(UNKNOWN, "LOW_TRAFFIC", evidence);

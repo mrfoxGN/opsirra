@@ -9,6 +9,7 @@ class ArchitectureTest {
         modules.getModuleByName("ai").orElseThrow();
         modules.getModuleByName("database").orElseThrow();
         modules.getModuleByName("investigation").orElseThrow();
+        modules.getModuleByName("collectors").orElseThrow();
         modules.verify();
     }
 }

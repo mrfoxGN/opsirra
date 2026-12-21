@@ -5,6 +5,7 @@ import com.opsirra.investigation.Investigations.Recorded;
 import com.opsirra.shared.Snapshots;
 import java.sql.*;
 import java.util.*;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -14,12 +15,25 @@ final class ExecutionHistory {
     private final JdbcClient db;
     private final Snapshots snapshots;
     private final Set<String> codes;
+    private final Map<InvestigationAgent.Id, EvidencePolicy> policies;
 
+    ExecutionHistory(JdbcClient db, Snapshots snapshots, Set<String> codes) {
+        this(db, snapshots, codes, List.of());
+    }
+
+    @Autowired
     ExecutionHistory(JdbcClient db, Snapshots snapshots,
-                     @Value("${opsirra.investigation.storage-codes:}") Set<String> codes) {
+                     @Value("${opsirra.investigation.storage-codes:}") Set<String> codes,
+                     List<EvidencePolicy> policies) {
         this.db = db;
         this.snapshots = snapshots;
         this.codes = Set.copyOf(codes);
+        var index = new HashMap<InvestigationAgent.Id, EvidencePolicy>();
+        for (var policy : policies)
+            for (var producer : policy.producers())
+                if (index.putIfAbsent(producer.id(), policy) != null)
+                    throw new IllegalArgumentException("Duplicate producer policy");
+        this.policies = Map.copyOf(index);
     }
 
     private void approved(String value) {
@@ -28,26 +42,36 @@ final class ExecutionHistory {
 
     void validate(Execution.Attempt attempt) {
         var agent = attempt.agent();
-        approved(agent.id().value());
-        approved(agent.version());
+        var policy = policies.get(agent.id());
+        if (policy == null) {
+            approved(agent.id().value());
+            approved(agent.version());
+            agent.capabilities().forEach(c -> approved(c.value()));
+        } else if (!policy.producers().contains(agent)) {
+            throw new IllegalArgumentException("Unapproved producer metadata");
+        }
         if (agent.capabilities().size() > 32) throw new IllegalArgumentException("Too many capabilities");
-        agent.capabilities().forEach(c -> approved(c.value()));
         if (snapshots.encode(attempt).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096)
             throw new IllegalArgumentException("Attempt metadata too large");
     }
 
     void validate(Evidence e) {
         var p = e.provenance();
-        approved(p.operation());
-        approved(e.key());
         var measurement = e.value() instanceof Evidence.Measurement m ? m : null;
-        var state = e.value() instanceof Evidence.State s ? s.code() : null;
+        var agent = p.producer().agent();
+        var policy = policies.get(agent.id());
+        if (policy == null) {
+            approved(p.operation());
+            approved(e.key());
+            approved(measurement == null ? ((Evidence.State)e.value()).code() : measurement.unit());
+        } else if (!policy.producers().contains(agent) || !policy.permits(e)) {
+            throw new IllegalArgumentException("Unapproved producer evidence");
+        }
         if (measurement != null) {
-            approved(measurement.unit());
             var n = measurement.amount();
             if (n.precision() > 38 || n.scale() < 0 || n.scale() > 12)
                 throw new IllegalArgumentException("Measurement outside storage bounds");
-        } else approved(state);
+        }
     }
 
     // The caller holds the investigation row lock until the attempt and all observations commit.

@@ -1,5 +1,7 @@
 package com.opsirra.database.internal.postgresql;
 
+import com.opsirra.database.DatabaseOperations.Column;
+import com.opsirra.database.DatabaseOperations.Definition;
 import com.opsirra.database.internal.Budget;
 import java.math.BigDecimal;
 import java.sql.*;
@@ -15,7 +17,7 @@ import static com.opsirra.database.internal.DiagnosticsPort.*;
 
 /** Approved, single-row operations only. No caller-controlled SQL or identifiers. */
 final class PostgresOperations {
-    private record Column(String key, Kind kind, Unit unit) {}
+    private static final Fact IDENTITY = new Fact("pg.identity", DATABASE, null, null, new State(StateCode.REACHABLE));
     private record Operation(String id, Scope scope, String sql, List<Column> columns) {}
 
     private static Column count(String key) { return new Column(key, GAUGE, COUNT); }
@@ -71,11 +73,25 @@ final class PostgresOperations {
                 new Column("postgresql.slowest_group_mean_ms", DURATION, MILLISECONDS))))
     );
 
+    private static boolean cumulative(Capability c) {
+        return c == ENGINE_METRICS || c == DEADLOCKS || c == RESOURCE_UTILIZATION;
+    }
+
+    static List<Definition> definitions() {
+        var definitions = new ArrayList<Definition>();
+        for (var capability : List.of(CONNECTIVITY, AVAILABILITY))
+            definitions.add(new Definition(capability, IDENTITY.operation(), IDENTITY.scope(), List.of(),
+                    Set.of(((State) IDENTITY.value()).value()), false));
+        OPERATIONS.forEach((c, op) -> definitions.add(new Definition(c, op.id(), op.scope(),
+                op.columns(), Set.of(), cumulative(c))));
+        return List.copyOf(definitions);
+    }
+
     record Visibility(boolean stats, boolean counts, boolean activities) {}
 
     static Reading read(Connection db, Capability c, Visibility visibility, Budget budget) throws SQLException {
         if (c == CONNECTIVITY || c == AVAILABILITY)
-            return success(c, List.of(new Fact("pg.identity", DATABASE, null, null, new State(StateCode.REACHABLE))));
+            return success(c, List.of(IDENTITY));
         if (c == SLOW_OPERATIONS) {
             var reason = instrumentation(db, budget);
             if (reason != Reason.NONE) return Reading.failure(c, NOT_CONFIGURED, reason);
@@ -92,8 +108,7 @@ final class PostgresOperations {
         budget.query();
         try (var statement = db.createStatement(); var rs = statement.executeQuery(op.sql())) {
             if (!rs.next()) return Reading.failure(c, INVALID_RESPONSE, Reason.EXECUTION);
-            boolean cumulative = c == ENGINE_METRICS || c == DEADLOCKS || c == RESOURCE_UTILIZATION;
-            var reset = cumulative ? rs.getTimestamp("stats_reset") : null;
+            var reset = cumulative(c) ? rs.getTimestamp("stats_reset") : null;
             List<Fact> facts = new ArrayList<>();
             for (int i = 0; i < op.columns().size(); i++) {
                 var column = op.columns().get(i);

@@ -1,6 +1,7 @@
 package com.opsirra.database.internal.mysql;
 
 import com.opsirra.database.ProviderId;
+import com.opsirra.database.DatabaseOperations;
 import com.opsirra.database.internal.*;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -21,8 +22,16 @@ import static com.opsirra.database.DatabaseDiagnostics.Status.*;
 
 @Component
 @EnableConfigurationProperties(MySqlProfiles.class)
-final class MySqlDiagnostics implements DiagnosticsPort {
-    private record Metric(String variable, Kind kind, Unit unit) {}
+final class MySqlDiagnostics implements DiagnosticsPort, DatabaseOperations {
+    private static final Fact IDENTITY = new Fact("mysql.identity",Scope.INSTANCE,null,null,new State(StateCode.REACHABLE));
+    private static final String GLOBAL = "mysql.global_status", ERRORS = "mysql.error_summary";
+    private static final Column DEADLOCK_COUNT = new Column("mysql.deadlock_errors",Kind.COUNTER,Unit.COUNT);
+    private static final Column LIMIT = new Column("mysql.max_connections",Kind.GAUGE,Unit.COUNT);
+    private static final Column UTILIZATION = new Column("mysql.utilization",Kind.RATIO,Unit.FRACTION);
+
+    private record Metric(String variable, Kind kind, Unit unit) {
+        Column column() { return new Column("mysql."+variable.toLowerCase(Locale.ROOT),kind,unit); }
+    }
     private static Metric counter(String name) { return new Metric(name,Kind.COUNTER,Unit.COUNT); }
     private static final Map<Capability,List<Metric>> METRICS = Map.of(
             ACTIVE_CONNECTIONS,List.of(new Metric("Threads_connected",Kind.GAUGE,Unit.COUNT),
@@ -50,6 +59,20 @@ final class MySqlDiagnostics implements DiagnosticsPort {
         this.profiles = profiles;
         this.secrets = secrets;
         this.internal = internal;
+    }
+
+    public List<Definition> definitions() {
+        var definitions = new ArrayList<Definition>();
+        for (var capability : List.of(CONNECTIVITY, AVAILABILITY))
+            definitions.add(new Definition(capability, IDENTITY.operation(), IDENTITY.scope(), List.of(),
+                    Set.of(((State) IDENTITY.value()).value()), false));
+        definitions.add(new Definition(DEADLOCKS, ERRORS, Scope.INSTANCE, List.of(DEADLOCK_COUNT), Set.of(), false));
+        METRICS.forEach((c, metrics) -> {
+            var columns = new ArrayList<>(metrics.stream().map(Metric::column).toList());
+            if (c == CONNECTION_SATURATION) columns.addAll(List.of(LIMIT, UTILIZATION));
+            definitions.add(new Definition(c, GLOBAL, Scope.INSTANCE, columns, Set.of(), false));
+        });
+        return List.copyOf(definitions);
     }
 
     public Descriptor descriptor() { return DESCRIPTOR; }
@@ -139,8 +162,7 @@ final class MySqlDiagnostics implements DiagnosticsPort {
 
     private Reading read(Connection db, Capability c, boolean enabled, Budget budget) throws SQLException {
         if (c == CONNECTIVITY || c == AVAILABILITY)
-            return new Reading(c,SUCCESS,Reason.NONE,Instant.now(),List.of(
-                    new Fact("mysql.identity",Scope.INSTANCE,null,null,new State(StateCode.REACHABLE))));
+            return new Reading(c,SUCCESS,Reason.NONE,Instant.now(),List.of(IDENTITY));
         if (c == DEADLOCKS && enabled) {
             budget.query();
             try (var s = db.createStatement(); var r = s.executeQuery("""
@@ -148,9 +170,8 @@ final class MySqlDiagnostics implements DiagnosticsPort {
                     WHERE ERROR_NUMBER=1213 LIMIT 1
                     """)) {
                 if (!r.next()) return Reading.failure(c,NOT_CONFIGURED,Reason.INSTRUMENTATION);
-                var value = new Measurement("mysql.deadlock_errors",r.getBigDecimal(1),Kind.COUNTER,Unit.COUNT);
                 return new Reading(c,SUCCESS,Reason.NONE,Instant.now(),List.of(
-                        new Fact("mysql.error_summary",Scope.INSTANCE,null,null,value)));
+                        fact(ERRORS, DEADLOCK_COUNT, r.getBigDecimal(1))));
             } finally {
                 budget.overall();
             }
@@ -173,11 +194,11 @@ final class MySqlDiagnostics implements DiagnosticsPort {
                     var metric = metrics.stream().filter(m -> m.variable().equalsIgnoreCase(name)).findFirst().orElseThrow();
                     var value = r.getBigDecimal(2);
                     if (value == null) continue;
-                    facts.add(fact(metric.variable().toLowerCase(Locale.ROOT),value,metric.kind(),metric.unit()));
+                    facts.add(fact(GLOBAL, metric.column(), value));
                     if (c == CONNECTION_SATURATION) {
                         var limit = r.getBigDecimal(3);
-                        facts.add(fact("max_connections",limit,Kind.GAUGE,Unit.COUNT));
-                        facts.add(fact("utilization",value.divide(limit,6,RoundingMode.HALF_UP),Kind.RATIO,Unit.FRACTION));
+                        facts.add(fact(GLOBAL, LIMIT, limit));
+                        facts.add(fact(GLOBAL, UTILIZATION, value.divide(limit,6,RoundingMode.HALF_UP)));
                     }
                 }
             }
@@ -189,8 +210,9 @@ final class MySqlDiagnostics implements DiagnosticsPort {
         return new Reading(c,SUCCESS,Reason.NONE,Instant.now(),facts);
     }
 
-    private Fact fact(String key, BigDecimal value, Kind kind, Unit unit) {
-        return new Fact("mysql.global_status",Scope.INSTANCE,null,null,new Measurement("mysql."+key,value,kind,unit));
+    private Fact fact(String operation, Column column, BigDecimal value) {
+        return new Fact(operation, Scope.INSTANCE, null, null,
+                new Measurement(column.key(), value, column.kind(), column.unit()));
     }
 
     private static Failure invalid() { return new Failure(INVALID_CONFIGURATION,Reason.PROFILE); }
