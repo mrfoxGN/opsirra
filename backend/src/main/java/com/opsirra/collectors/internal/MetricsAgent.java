@@ -60,8 +60,9 @@ final class MetricsAgent extends Collector {
             run.count(origin, "available_targets", summary.available());
             run.add(origin, "availability_ratio", ratio(summary.available(), summary.targets()));
         } else {
-            run.count(origin, "request_count", summary.requests());
-            run.count(origin, "http_5xx_count", summary.errors());
+            String prefix = summary.partial() ? "observed_" : "";
+            run.count(origin, prefix + "request_count", summary.requests());
+            run.count(origin, prefix + "http_5xx_count", summary.errors());
             if (summary.errorRatio() != null)
                 run.add(origin, "error_ratio", ratio(summary.errors(), summary.requests()));
         }

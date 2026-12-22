@@ -296,4 +296,14 @@ class DatabaseCollectorTest {
         var value = new com.opsirra.investigation.Evidence.Measurement(BigDecimal.ONE,"DURATION.MILLISECONDS");
         return new com.opsirra.investigation.Evidence(randomUUID(),p,"duration",value);
     }
+
+    @Test void eligibilityDoesNotReplaceExecutionAuthorization() {
+        assertFalse(collector.eligible(context));
+        when(catalog.eligible(context.serviceId(),"test")).thenReturn(true);
+        assertTrue(collector.eligible(context));
+        when(registry.get(context.serviceId())).thenReturn(service(context.serviceId(),"prod",Verification.VERIFIED));
+        assertFalse(collector.eligible(context));
+        assertEquals(Failure.PERMISSION_DENIED,execute().failure());
+        assertTrue(queries.isEmpty());
+    }
 }

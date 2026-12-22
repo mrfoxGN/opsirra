@@ -10,6 +10,7 @@ import java.util.Set;
 /** Future registration key is metadata().id(). No execution or discovery policy lives here. */
 public interface InvestigationAgent {
     Metadata metadata();
+    default boolean eligible(Investigation context) { return true; }
     Execution.Result execute(Execution.Request request, Cancellation cancellation);
 
     @FunctionalInterface

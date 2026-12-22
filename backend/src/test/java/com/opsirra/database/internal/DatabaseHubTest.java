@@ -102,4 +102,25 @@ class DatabaseHubTest {
                     .until(() -> hub.testConnection(target).status()==SUCCESS);
         }
     }
+
+    @Test void eligibilityRequiresEnabledApprovedBindingInScope() {
+        var targets = mock(Targets.class);
+        var port = new SyntheticKeyValue();
+        var providers = new DatabaseProviderRegistry(List.of(port));
+        var row = new Target(target,"cache","lab",port.descriptor().id(),true,1);
+        var off = new Target(target,"cache","lab",row.provider(),false,1);
+        var relation = DatabaseCatalog.Relationship.CACHE;
+        var hub = new DatabaseHub(true,targets,null,providers,execution);
+        when(targets.lookup(target,service)).thenReturn(Optional.of(new Targets.Entry(row,"cache-0")));
+        when(targets.list(service)).thenReturn(List.of(new DatabaseCatalog.Binding(row,relation,false)));
+        assertFalse(hub.eligible(service,"lab"));
+        when(targets.list(service)).thenReturn(List.of(new DatabaseCatalog.Binding(off,relation,true)));
+        assertFalse(hub.eligible(service,"lab"));
+        when(targets.list(service)).thenReturn(List.of(new DatabaseCatalog.Binding(row,relation,true)));
+        assertFalse(new DatabaseHub(false,targets,null,providers,execution).eligible(service,"lab"));
+        assertFalse(hub.eligible(service,"prod"));
+        assertTrue(hub.eligible(service,"lab"));
+        when(targets.lookup(target,service)).thenReturn(Optional.of(new Targets.Entry(row,"remote")));
+        assertFalse(hub.eligible(service,"lab"));
+    }
 }

@@ -50,7 +50,7 @@ final class CollectorEvidencePolicy implements EvidencePolicy {
                     default -> false;
                 };
                 case "HTTP" -> switch (key) {
-                    case "request_count", "http_5xx_count" -> measurement(evidence, "count");
+                    case "request_count", "http_5xx_count", "observed_request_count", "observed_http_5xx_count" -> measurement(evidence, "count");
                     case "error_ratio" -> measurement(evidence, "ratio");
                     default -> false;
                 };

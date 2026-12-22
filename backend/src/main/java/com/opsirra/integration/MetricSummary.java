@@ -5,9 +5,9 @@ import java.time.Instant;
 import java.util.*;
 import java.util.stream.Collectors;
 
-public record MetricSummary(String problem, int targets, int available, long requests, long errors, Double errorRatio) {
+public record MetricSummary(String problem, int targets, int available, long requests, long errors, Double errorRatio, boolean partial) {
     private static MetricSummary invalid(String problem) {
-        return new MetricSummary(problem, 0, 0, 0, 0, null);
+        return new MetricSummary(problem, 0, 0, 0, 0, null, false);
     }
 
     public static MetricSummary calculate(UUID source, Selection selector, Signal signal, int seconds,
@@ -20,7 +20,10 @@ public record MetricSummary(String problem, int targets, int available, long req
         int up = 0;
         var targets = new HashSet<List<String>>();
         var coverage = new HashMap<List<String>, List<Instant>>();
-        for (var entry : series.entrySet()) {
+        boolean partial = false;
+        // Longest first so each target has an independent reference scrape timeline.
+        for (var entry : series.entrySet().stream()
+                .sorted(Comparator.comparingInt(e -> -e.getValue().size())).toList()) {
             var labels = entry.getKey();
             var points = entry.getValue();
             String status = labels.getOrDefault("status", "");
@@ -35,7 +38,13 @@ public record MetricSummary(String problem, int targets, int available, long req
             if (http) {
                 var times = points.stream().map(Sample::time).toList();
                 var other = coverage.putIfAbsent(List.of(job, instance), times);
-                if (other != null && !other.equals(times)) return invalid("INCOMPLETE_SERIES");
+                if (other == null) {
+                    if (times.getFirst().isAfter(start.plusSeconds(16))) return invalid("SPARSE");
+                } else {
+                    int offset = other.size() - times.size();
+                    if (!other.subList(offset, other.size()).equals(times)) return invalid("INCOMPLETE_SERIES");
+                    partial |= offset > 0;
+                }
             }
             Instant previous = null;
             long last = 0;
@@ -45,7 +54,7 @@ public record MetricSummary(String problem, int targets, int available, long req
                 Instant time = point.time();
                 if (time.isBefore(start) || time.isAfter(at) || previous != null && !time.isAfter(previous))
                     return invalid("INVALID_TIME");
-                if (http && time.isAfter((previous == null ? start : previous).plusSeconds(16)))
+                if (http && previous != null && time.isAfter(previous.plusSeconds(16)))
                     return invalid("SPARSE");
                 if (point.value().endsWith("Inf")) return invalid("INVALID_VALUE");
                 double value = Double.parseDouble(point.value());
@@ -65,7 +74,7 @@ public record MetricSummary(String problem, int targets, int available, long req
                 return invalid("SPARSE");
             if (!http) up += (int)last;
         }
-        Double rate = total == 0 ? null : (double)errors/total;
-        return new MetricSummary(null, targets.size(), up, total, errors, rate);
+        Double rate = partial || total == 0 ? null : (double)errors/total;
+        return new MetricSummary(null, targets.size(), up, total, errors, rate, partial);
     }
 }

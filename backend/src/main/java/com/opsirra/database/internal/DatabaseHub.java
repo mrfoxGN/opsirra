@@ -48,6 +48,19 @@ final class DatabaseHub implements DatabaseCatalog, DatabaseDiagnostics {
 
     public List<Binding> forService(UUID service) { return targets.list(service); }
 
+    public boolean eligible(UUID serviceId, String environment) {
+        if (!enabled) return false;
+        for (var binding : targets.list(serviceId)) {
+            var target = binding.target();
+            if (!binding.enabled() || !target.enabled() || !environment.equals(target.environment())) continue;
+            var entry = targets.lookup(target.id(), serviceId).orElse(null);
+            if (entry == null || !target.equals(entry.target())) continue;
+            var port = providers.find(target.provider());
+            if (port != null && port.approves(entry.profile(), environment)) return true;
+        }
+        return false;
+    }
+
     public Result testConnection(UUID id) {
         var call = new DatabaseExecution.Call(UUID.randomUUID(), UUID.randomUUID(), null,
                 Objects.requireNonNull(id), Instant.now(), System.nanoTime());

@@ -92,4 +92,19 @@ class DetectorTest {
         assertEquals(PAUSED,new Detector(null).read(disabled,mapping,now).outcome());
         assertEquals(PAUSED,new Detector(null).read(http,unverified,now).outcome());
     }
+
+    @Test void alignedLateSuffixCannotEstablishAFullWindowRate() {
+        var data = new ArrayList<Sample>();
+        for (int i = 0; i < 24; i++) {
+            data.add(point("one","200",120-5*i,""+i));
+            if (i >= 9) data.add(point("one","500",120-5*i,"100"));
+        }
+        var config = new Config(http.type(),true,null,120,null,null,null,null,null);
+        var reading = Detector.classify(config,mapping,now,data);
+        assertEquals(UNKNOWN,reading.outcome());
+        assertEquals("PARTIAL_COVERAGE",reading.reason());
+        assertNull(reading.evidence());
+        data.removeIf(p -> p.labels().get("status").equals("200"));
+        assertEquals("SPARSE",Detector.classify(config,mapping,now,data).reason());
+    }
 }

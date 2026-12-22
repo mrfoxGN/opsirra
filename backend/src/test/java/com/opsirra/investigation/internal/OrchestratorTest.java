@@ -37,6 +37,7 @@ class OrchestratorTest {
     final AtomicBoolean cancelled = new AtomicBoolean();
     final StagedEngine engine;
     boolean includeRatios;
+    boolean databaseEligible = true;
     CountDownLatch barrier = new CountDownLatch(0);
 
     static class Model implements StructuredModel {
@@ -96,6 +97,7 @@ class OrchestratorTest {
 
     InvestigationAgent collector(String name) {
         return new InvestigationAgent() {
+            public boolean eligible(Investigation scope) { return !name.equals("database") || databaseEligible; }
             public Metadata metadata() { return new Metadata(new Id(name),"1",Role.COLLECTOR,Set.of(new Capability(name))); }
             public Result execute(Request req, Cancellation token) {
                 assertEquals(context,req.context());
@@ -270,6 +272,16 @@ class OrchestratorTest {
         cancelled.set(true);
         assertEquals(CANCELLED,pending.get(2,TimeUnit.SECONDS).status());
         assertTrue(interrupted.await(1,TimeUnit.SECONDS));
+        assertTrue(records.isEmpty());
+    }
+
+    @Test void ineligibleDatabaseExcludedBeforeSelection() {
+        databaseEligible = false;
+        model.answer = data -> choose(Action.DATABASE);
+        execute("HTTP_5XX_RATE",ALL,8);
+        var offered = model.prompts.getFirst().get("availableCollectors");
+        assertEquals(2,offered.size());
+        assertFalse(offered.toString().contains("DATABASE"));
         assertTrue(records.isEmpty());
     }
 }

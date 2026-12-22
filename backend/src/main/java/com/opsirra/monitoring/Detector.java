@@ -37,6 +37,7 @@ record Detector(Observability hub) {
         var summary = MetricSummary.calculate(mapping.metricsId(), mapping.metricsSelector(),
                 http ? Signal.HTTP : Signal.UP, c.windowSeconds(), at, samples);
         if (summary.problem() != null) return Reading.unknown(summary.problem());
+        if (summary.partial()) return Reading.unknown("PARTIAL_COVERAGE");
         var start = at.minusSeconds(c.windowSeconds());
         long total = summary.requests(), errors = summary.errors();
         int up = summary.available();

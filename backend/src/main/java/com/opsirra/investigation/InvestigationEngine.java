@@ -76,6 +76,7 @@ public interface InvestigationEngine {
         public Busy() { super("Investigation capacity unavailable"); }
     }
 
+    boolean eligible(Investigation context, Role role, Capability capability);
     List<Metadata> candidates(Role role, Capability capability);
     default Investigations.Run execute(Plan plan, Cancellation cancellation) {
         var stages = plan.steps().stream().map(step -> new Stage(List.of(step))).toList();

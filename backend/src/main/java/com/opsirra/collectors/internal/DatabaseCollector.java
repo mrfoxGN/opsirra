@@ -9,6 +9,7 @@ import com.opsirra.integration.Observability.Verification;
 import com.opsirra.investigation.Evidence;
 import com.opsirra.investigation.Execution;
 import com.opsirra.investigation.Execution.Failure;
+import com.opsirra.investigation.Investigation;
 import com.opsirra.investigation.InvestigationAgent;
 import com.opsirra.registry.RegistryService;
 import java.math.BigDecimal;
@@ -40,6 +41,21 @@ final class DatabaseCollector implements InvestigationAgent {
 
     public Metadata metadata() { return METADATA; }
 
+    private boolean authorized(Investigation context) {
+        var service = registry.get(context.serviceId());
+        return service != null && context.serviceId().equals(service.id())
+                && context.environment().equals(service.environment())
+                && service.verification() == Verification.VERIFIED;
+    }
+
+    @Override public boolean eligible(Investigation context) {
+        try {
+            return authorized(context) && catalog.eligible(context.serviceId(), context.environment());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
     public Execution.Result execute(Execution.Request request, Cancellation cancellation) {
         var run = new Collector.Run(request, cancellation);
         var failure = run.stop();
@@ -57,13 +73,10 @@ final class DatabaseCollector implements InvestigationAgent {
 
     private Failure collect(Collector.Run run) {
         var context = run.request.context();
-        var service = registry.get(context.serviceId());
-        if (service == null || !context.serviceId().equals(service.id())
-                || !context.environment().equals(service.environment())
-                || service.verification() != Verification.VERIFIED) return Failure.PERMISSION_DENIED;
+        if (!authorized(context)) return Failure.PERMISSION_DENIED;
         var stop = run.stop();
         if (stop != Failure.NONE) return stop;
-        var bindings = catalog.forService(service.id()).stream()
+        var bindings = catalog.forService(context.serviceId()).stream()
                 .sorted(Comparator.comparing(binding -> binding.target().id()))
                 .toList();
         if (bindings.isEmpty()) return Failure.UNAVAILABLE;
@@ -94,7 +107,7 @@ final class DatabaseCollector implements InvestigationAgent {
             var checks = EnumSet.copyOf(CHECKS);
             checks.retainAll(descriptor.get().capabilities());
             var query = new DatabaseDiagnostics.Request(UUID.randomUUID(), context.correlationId(),
-                    service.id(), target.id(), checks, run.request.budget().deadline());
+                    context.serviceId(), target.id(), checks, run.request.budget().deadline());
             calls++;
             DatabaseDiagnostics.Result result;
             try {

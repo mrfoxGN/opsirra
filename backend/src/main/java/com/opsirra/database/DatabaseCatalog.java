@@ -13,6 +13,7 @@ public interface DatabaseCatalog {
     Target register(Registration registration);
     Target enabled(UUID targetId, boolean enabled);
     void bind(UUID serviceId, UUID targetId, Relationship relationship, boolean enabled);
+    boolean eligible(UUID serviceId, String environment);
     List<Binding> forService(UUID serviceId);
     DatabaseDiagnostics.Result testConnection(UUID targetId);
 }

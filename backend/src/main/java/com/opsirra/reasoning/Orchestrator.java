@@ -53,7 +53,8 @@ public final class Orchestrator {
         for (var collector : Set.copyOf(authorized)) {
             var capability = capability(collector);
             var candidates = engine.candidates(Role.COLLECTOR, capability);
-            if (candidates.size() == 1 && candidates.getFirst().id().value().equals(capability.value()))
+            if (candidates.size() == 1 && candidates.getFirst().id().value().equals(capability.value())
+                    && engine.eligible(investigation, Role.COLLECTOR, capability))
                 available.add(collector);
         }
         return engine.execute(requestId,investigation,new Workflow(scope.ruleType(),available,full),cancellation);

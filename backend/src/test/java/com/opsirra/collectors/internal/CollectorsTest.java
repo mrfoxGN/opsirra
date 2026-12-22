@@ -173,4 +173,22 @@ class CollectorsTest {
         }
         verify(hub, never()).raw(source, prom, Signal.HTTP, 30, end);
     }
+
+    @Test void lateHttpCounterOnlyReportsObservedDeltas() {
+        var samples = new ArrayList<Sample>();
+        for (int i = 0; i < 24; i++) {
+            for (String status : i < 9 ? List.of("200") : List.of("500","200")) {
+                var point = point("a", status, 120 - 5*i, "" + (status.equals("200") ? i : 100+i));
+                samples.add(new Sample(point.labels(), point.time().plusMillis(100), point.value(), source, prom));
+            }
+        }
+        when(hub.raw(source,prom,Signal.UP,120,end)).thenReturn(List.of(point("a","",5,"1")));
+        when(hub.raw(source,prom,Signal.HTTP,120,end)).thenReturn(samples);
+        var result = metrics.execute(request(metrics,120,6), () -> false);
+        assertEquals(Status.SUCCESS, result.status());
+        assertEquals(Map.of("target_count",1d,"available_targets",1d,"availability_ratio",1d,
+                "observed_request_count",37d,"observed_http_5xx_count",14d), amounts(result,source));
+        samples.remove(15);
+        assertEquals(Failure.INVALID_OUTPUT, metrics.execute(request(metrics,120,6), () -> false).failure());
+    }
 }

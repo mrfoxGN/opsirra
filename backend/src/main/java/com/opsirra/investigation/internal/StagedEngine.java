@@ -26,6 +26,11 @@ final class StagedEngine implements InvestigationEngine, AutoCloseable {
         this.history = history;
     }
 
+    public boolean eligible(Investigation context, Role role, Capability capability) {
+        var matches = registry.matching(role, capability);
+        return matches.size() == 1 && matches.getFirst().agent().eligible(context);
+    }
+
     public List<Metadata> candidates(Role role, Capability capability) {
         return registry.matching(role, capability).stream().map(AgentRegistry.Entry::metadata).toList();
     }
