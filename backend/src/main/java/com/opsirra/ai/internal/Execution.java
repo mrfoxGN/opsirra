@@ -13,6 +13,7 @@ import java.time.*;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.function.Predicate;
+import java.util.function.BooleanSupplier;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.web.client.RestClientException;
 import static com.opsirra.ai.Agent.Status.*;
@@ -24,7 +25,8 @@ final class Execution implements StructuredModel, AutoCloseable {
 
     private static final ObjectMapper JSON = JsonMapper.builder()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
                     DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
                     DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
                     DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
@@ -48,8 +50,14 @@ final class Execution implements StructuredModel, AutoCloseable {
     }
 
     public <O extends Record> Result<O> generate(Context context, String instructions, String evidence,
-                                               Class<O> type, Predicate<O> valid) {
+                                               Class<O> type, Predicate<O> valid, BooleanSupplier cancelled) {
+        return generate(context,instructions,evidence,type,valid,cancelled,null);
+    }
+
+    public <O extends Record> Result<O> generate(Context context, String instructions, String evidence,
+                                               Class<O> type, Predicate<O> valid, BooleanSupplier cancelled, Profile profile) {
         long start = System.nanoTime();
+        if (cancelled.getAsBoolean()) return result(CANCELLED, null, start);
         if (chat == null) return result(settings.enabled() ? MISCONFIGURED : AI_DISABLED, null, start);
         if ((long) instructions.length() + evidence.length() > settings.inputChars())
             return result(INPUT_TOO_LARGE, null, start);
@@ -60,13 +68,20 @@ final class Execution implements StructuredModel, AutoCloseable {
         try {
             task = pool.submit(() -> {
                 var schema = new BeanOutputConverter<>(type).getJsonSchemaMap();
+                if (profile != null) {
+                    var specialized = profile.specialize(JSON.valueToTree(schema));
+                    schema = JSON.convertValue(specialized, new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>() {});
+                }
                 if (!end.isAfter(Instant.now())) return result(TIMEOUT, null, start);
+                if (Thread.currentThread().isInterrupted()) return result(CANCELLED, null, start);
                 String text = chat.call(instructions, evidence, schema);
                 if (text == null) return result(INVALID_OUTPUT, null, start);
                 if (text.length() > settings.outputChars()) return result(OUTPUT_TOO_LARGE, null, start);
                 try {
-                    O output = JSON.readValue(text, type);
-                    if (output != null && valid.test(output)) return result(SUCCESS, output, start);
+                    var tree = JSON.readTree(text);
+                    O output = JSON.treeToValue(tree, type);
+                    if (output != null && tree.equals(JSON.valueToTree(output)) && valid.test(output))
+                        return result(SUCCESS, output, start);
                 } catch (IOException | IllegalArgumentException ignored) {
                     // Never log model content or parser diagnostics.
                 }
@@ -76,7 +91,22 @@ final class Execution implements StructuredModel, AutoCloseable {
             return result(BUSY, null, start);
         }
         try {
-            return task.get(Duration.between(Instant.now(), end).toNanos(), TimeUnit.NANOSECONDS);
+            while (true) {
+                if (cancelled.getAsBoolean()) {
+                    task.cancel(true);
+                    return result(CANCELLED, null, start);
+                }
+                long left = Duration.between(Instant.now(), end).toNanos();
+                if (left <= 0) throw new TimeoutException();
+                try {
+                    var completed = task.get(Math.min(left, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS);
+                    if (cancelled.getAsBoolean()) return result(CANCELLED, null, start);
+                    if (!Instant.now().isBefore(end)) return result(TIMEOUT, null, start);
+                    return completed;
+                } catch (TimeoutException poll) {
+                    // Recheck cancellation without starting another inference.
+                }
+            }
         } catch (TimeoutException | InterruptedException e) {
             task.cancel(true);
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();

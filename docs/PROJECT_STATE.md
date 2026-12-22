@@ -20,6 +20,45 @@
 
 - Phase 03-D: Real evidence collectors implemented and live validated.
 
+## Phase 03-E implementation and offline validation
+
+Date: 2026-12-21
+
+- E.1 reuses the secure Spring AI client, bounded inference and exact proxy schemas.
+- E.2 dynamic collection, parallel execution, replan, cancellation, owner fencing
+  and PostgreSQL replay passed offline. No automatic incident dispatch.
+- E.3 adds ranked evidence-backed hypotheses, counterevidence, gaps and additional collection.
+- E.4 adds advisory recommendations and independent review with one bounded revision.
+- E.5 integrates the four roles under one investigation with a durable decision journal.
+- Defaults remain three collection rounds, eight shared calls and 120 seconds.
+- Consolidated offline Maven clean verify passed 194 tests, zero failures, errors or skips.
+  Includes Spring Modulith verification and 53 investigation persistence tests.
+- All nine Python tests passed with private Unix sockets and a fake upstream.
+- Operator-reported deployment has V7, a healthy Core, working Unix inference transport
+  and a durable investigation_reasoning journal. The first live attempt ended at
+  ORCHESTRATION with INVALID_OUTPUT before any collection. The lease was released.
+  The root cause remains unconfirmed.
+- E.6 adds context-aware schema profiles, compact prompts, stricter grounding and
+  exact proxy checks for all four roles. No migration or deployment change.
+- Targeted E.6 offline checks passed 54 distinct Java tests including Modulith and
+  Java-to-Python schema compatibility, plus 11 Python proxy tests. No full rerun.
+### E.7 local synthetic results (2026-12-21)
+
+One cold and one preloaded pass per model, 12 independent scenarios each. Warm quality by role and weighted mean latency including failures are below. Resident sizes come from Ollama.
+
+| Qwen 2.5 | Plan /6 | Diagnose /2 | Advise /2 | Review /2 | Parsed /12 | Accepted /12 | Quality /12 | Mean ms | Resident |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.5B | 5 | 1 | 1 | 1 | 10 | 10 | 8 | 501 | 481 MB |
+| 3B | 6 | 1 | 0 | 0 | 9 | 8 | 7 | 2105 | 2.5 GB |
+| 7B | 6 | 1 | 0 | 1 | 11 | 11 | 8 | 1959 | 4.7 GB |
+
+Cold quality totals were 8, 3 and 1 respectively. The 3B and 7B planning runs lost five and six cases to TIMEOUT or BUSY. Ollama recorded canceled 7B loads at 30 seconds. Warm 3B ran 30% CPU with 7B cached, so its latency is confounded. Both other models ran fully on GPU. Warm 7B parsed count was reconstructed from per-case logs after fixing a summary counter. Synthetic IDs vary between runs.
+
+All three missed acceptance of the supported review. Both 7B recommendations passed Java checks but missed the expected first action. Investigate these cases and the zero-error diagnosis before rollout. Production remains configured for 0.5B. Review the 3B license before commercial adoption.
+
+- Phase E still needs approved deployment and live four-role acceptance. Phase F has not started.
+- Manual commands and pass criteria are in docs/PHASE_03_E_REASONING.md.
+
 ## Phase 03-D final validation
 
 Date: 2026-12-21
@@ -176,10 +215,12 @@ MySQL outage:
 ## Current deployment
 
 - Core image: opsirra-core:collectors-d.
-- Database schema: V6.
+- Database schema: V7.
+- Reasoning probe disabled. Core bind-mounts backend/target/opsirra-core-0.2.0.jar.
+  Keep builds isolated and preserve that file.
 - Previous image preserved: opsirra-core:before-v6.
 - Deployment requires docker-compose.investigation.yml followed by
-  docker-compose.collectors.yml after the base, AI and database files.
+  docker-compose.collectors.yml and docker-compose.reasoning.yml after the base, AI and database files.
 - Collector rollback image: opsirra-core:before-collectors-d.
 - Pre-V6 database backup created and archive listing verified.
 - Backup restoration has not been tested.
@@ -242,7 +283,10 @@ MySQL outage:
 - Diagnostic fixture certificates require renewal.
 - Automated tests must run without exported deployment
   probe environment variables.
-- Deterministic evidence collectors implemented; AI reasoning agents pending.
+- Four-agent results use validated structured proposals. Model quality, meaningful
+  live hypotheses and successful end-to-end inference remain unverified.
+- Budgets are process-local. Interrupted work retains committed checkpoints and
+  requires explicit recovery. There is no automatic resume or remediation.
 - Live interruption scenarios were not repeated after V6.
 - Deployment commands omitting the collectors override may select
   an older Core image. The historical B.6 deployment script must
@@ -264,7 +308,7 @@ MySQL outage:
 
 ## Next phases
 
-- Phase 03-E: Intelligent AI agents and bounded reasoning loops.
+- Phase 03-E: E.7 comparison complete. Resolve reasoning failures before approved rollout and live four-agent validation.
 - Phase 03-F: End-to-end investigation.
 - Phase 03-G: Stabilization.
 - Phase 04: GitHub and source code intelligence.
@@ -274,3 +318,4 @@ MySQL outage:
 - docs/PHASE_03_B_DATABASE_HUB.md
 - docs/PHASE_03_C_ORCHESTRATION.md
 - docs/PHASE_03_D_COLLECTORS.md
+- docs/PHASE_03_E_REASONING.md

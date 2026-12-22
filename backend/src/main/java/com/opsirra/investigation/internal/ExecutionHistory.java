@@ -108,6 +108,18 @@ final class ExecutionHistory {
         }
     }
 
+    void checkpoint(Investigation.Id id, UUID owner, int ordinal, Investigations.Decision decision) {
+        db.sql("""
+                insert into investigation_reasoning(investigation_id,ordinal,owner_id,decision)
+                values (?,?,?,?)
+                """).params(id.value(),ordinal,owner,snapshots.encode(decision)).update();
+    }
+
+    <T extends Investigations.Decision> List<T> decisions(Investigation.Id id, Class<T> type) {
+        return db.sql("select decision from investigation_reasoning where investigation_id=? order by ordinal")
+                .param(id.value()).query(String.class).list().stream().map(s -> snapshots.decode(s,type)).toList();
+    }
+
     void validateOutcome(Investigation.Id id, Investigations.Status status) {
         if (status == Investigations.Status.PARTIAL && !db.sql("""
                 select exists(select from investigation_execution where investigation_id=? and status in ('SUCCESS','PARTIAL'))

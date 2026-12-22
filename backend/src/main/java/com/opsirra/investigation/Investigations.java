@@ -17,6 +17,9 @@ public interface Investigations {
         public Recorded { evidence = List.copyOf(evidence); }
     }
 
+    interface Decision {}
+    <T extends Decision> List<T> decisions(Id id, Class<T> type);
+
     Run create(UUID requestId, Investigation context);
     Run get(Id id);
     Run start(Id id);

@@ -33,16 +33,26 @@ final class StagedEngine implements InvestigationEngine, AutoCloseable {
     @Override public void close() { capacity.shutdown(); }
 
     public Run execute(StagedPlan plan, Cancellation cancellation) {
+        return dispatch(plan.requestId(),plan.context(),plan.stages(),null,cancellation);
+    }
+
+    public Run execute(UUID requestId, Investigation context, StagePlanner planner, Cancellation cancellation) {
+        return dispatch(requestId,context,List.of(),Objects.requireNonNull(planner),cancellation);
+    }
+
+    private Run dispatch(UUID requestId, Investigation context, List<Stage> stages, StagePlanner planner,
+                         Cancellation cancellation) {
         Objects.requireNonNull(cancellation);
         if (TransactionSynchronizationManager.isActualTransactionActive())
             throw new IllegalStateException("Dispatch requires a transaction-free caller");
         try (var admission = capacity.admit()) {
-            return coordinate(plan,cancellation,admission);
+            var run = runs.create(requestId,context);
+            return coordinate(run,stages,planner,cancellation,admission);
         }
     }
 
-    private Run coordinate(StagedPlan plan, Cancellation cancellation, AgentCapacity.Admission admission) {
-        var run = runs.create(plan.requestId(), plan.context());
+    private Run coordinate(Run run, List<Stage> stages, StagePlanner planner, Cancellation cancellation,
+                           AgentCapacity.Admission admission) {
         if (run.status() != PENDING) return run;
         var id = run.context().id();
         try {
@@ -52,7 +62,7 @@ final class StagedEngine implements InvestigationEngine, AutoCloseable {
         }
         var session = new Session(run.context(), cancellation);
         try {
-            return session.execute(plan.stages(),admission);
+            return session.execute(stages,planner,admission);
         } catch (InvestigationStore.ClaimConflict conflict) {
             // Neither renew nor finalize on behalf of a lost owner.
             return runs.timeoutOwnedOrRead(id);
@@ -79,9 +89,34 @@ final class StagedEngine implements InvestigationEngine, AutoCloseable {
         private long renewal;
         private Failure stop = Failure.NONE;
 
-        Run execute(List<Stage> stages, AgentCapacity.Admission admission) {
-            for (var stage : stages) {
+        Run execute(List<Stage> stages, StagePlanner planner, AgentCapacity.Admission admission) {
+            int checkpoints = 0;
+            var fixed = stages.iterator();
+            var scheduled = new ArrayList<Step>();
+            List<Investigations.Recorded> records = List.of();
+            while (planner != null || fixed.hasNext()) {
                 if (stopping()) return stopped(stop);
+                Stage stage;
+                if (planner == null) stage = fixed.next();
+                else {
+                    Next next = plan(planner,records,admission);
+                    if (stopping()) return stopped(stop);
+                    if (next instanceof Checkpoint checkpoint) {
+                        if (++checkpoints > 8) return finishPlanning(Failure.LIMIT);
+                        runs.checkpoint(context,checkpoints,checkpoint.decision());
+                        next = checkpoint.next();
+                        if (next == Resume.PLANNING) continue;
+                    }
+                    if (next == Resume.PLANNING) return finishPlanning(Failure.INVALID_OUTPUT);
+                    if (next instanceof Stop end) return finishPlanning(end.failure());
+                    stage = (Stage) next;
+                    if (stage.steps().stream().anyMatch(step -> step.role() != Role.COLLECTOR)
+                            || stage.steps().stream().map(Step::capability).distinct().count() != stage.steps().size())
+                        return finishPlanning(Failure.INVALID_OUTPUT);
+                    scheduled.addAll(stage.steps());
+                    if (scheduled.size() > 64 || scheduled.stream().mapToLong(s -> s.budget().maxOutputs()).sum() > 100)
+                        return finishPlanning(Failure.LIMIT);
+                }
                 var jobs = stage.steps().stream().map(this::prepare).toList();
                 coordinateStage(jobs,admission);
                 Failure barrier = Failure.NONE;
@@ -105,13 +140,62 @@ final class StagedEngine implements InvestigationEngine, AutoCloseable {
                 if (barrier != Failure.NONE)
                     return stageRetained ? runs.finish(context.id(),PARTIAL,firstFailure) : stopped(barrier);
                 retained |= stageRetained;
-                if (jobs.stream().anyMatch(j -> j.result != null && !j.result.outputs().isEmpty()
+                if (planner != null) {
+                    records = List.copyOf(runs.history(context.id()));
+                    snapshot = EvidenceSnapshot.aggregate(context.id(),records);
+                } else if (jobs.stream().anyMatch(j -> j.result != null && !j.result.outputs().isEmpty()
                         && j.request.attempt().agent().role() == Role.COLLECTOR))
                     snapshot = runs.snapshot(context.id());
             }
             if (stopping()) return stopped(stop);
             return runs.finish(context.id(),firstFailure == Failure.NONE ? COMPLETED : retained ? PARTIAL : FAILED,
                     firstFailure);
+        }
+
+        private Run finishPlanning(Failure reason) {
+            if (reason == Failure.CANCELLED || reason == Failure.DEADLINE && !retained) return stopped(reason);
+            if (reason == Failure.NONE && snapshot.items().isEmpty()) reason = Failure.UNAVAILABLE;
+            issue(reason);
+            return runs.finish(context.id(),firstFailure == Failure.NONE ? COMPLETED : retained ? PARTIAL : FAILED,
+                    firstFailure);
+        }
+
+        // Keep claim renewal and cancellation on the coordinator while inference occupies a bounded worker.
+        private Next plan(StagePlanner planner, List<Investigations.Recorded> records, AgentCapacity.Admission admission) {
+            var current = snapshot;
+            var task = new FutureTask<>(() -> planner.next(context,current,records,
+                    () -> Thread.currentThread().isInterrupted() || capacity.closing()
+                            || !Instant.now().isBefore(context.deadline())));
+            var waitingSince = System.nanoTime();
+            boolean launched = false;
+            try {
+                while (!stopping()) {
+                    heartbeat();
+                    if (!launched) {
+                        launched = admission.launch(task) != null;
+                        if (!launched) {
+                            if (System.nanoTime() - waitingSince >= TimeUnit.MILLISECONDS.toNanos(250))
+                                return new Stop(Failure.BUSY);
+                            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                            continue;
+                        }
+                    }
+                    try {
+                        var next = task.get(10,TimeUnit.MILLISECONDS);
+                        return next == null ? new Stop(Failure.INVALID_OUTPUT) : next;
+                    } catch (TimeoutException pending) {
+                        // Continue renewing even when a model takes longer than the owner lease.
+                    }
+                }
+                return new Stop(stop);
+            } catch (InterruptedException interruptedWait) {
+                interrupted = true;
+                return new Stop(Failure.CANCELLED);
+            } catch (ExecutionException failed) {
+                return new Stop(Failure.INTERNAL_ERROR);
+            } finally {
+                task.cancel(true);
+            }
         }
 
         private Job prepare(Step step) {

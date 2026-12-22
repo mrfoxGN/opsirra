@@ -66,6 +66,11 @@ public class Incidents {
         });
     }
 
+    public IncidentOpened opening(UUID id) {
+        var incident = get(id);
+        return new IncidentOpened(incident.id(),incident.scope(),incident.openedAt());
+    }
+
     Incident get(UUID id) {
         return json.decode(db.sql("select snapshot from incident where id=?").param(id)
                 .query(String.class).optional().orElseThrow(), Incident.class);

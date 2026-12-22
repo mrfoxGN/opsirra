@@ -119,15 +119,26 @@ final class InvestigationStore implements Investigations {
     }
 
     public void record(Execution.Result result) {
+        underClaim(result.request().context(), () -> history.append(result));
+    }
+
+    void checkpoint(Investigation context, int ordinal, Decision decision) {
+        underClaim(context, () -> history.checkpoint(context.id(), owner, ordinal, decision));
+    }
+
+    public <T extends Decision> List<T> decisions(Id id, Class<T> type) {
+        return history.decisions(id,type);
+    }
+
+    private void underClaim(Investigation context, Runnable append) {
         transactions.executeWithoutResult(tx -> {
-            var context = result.request().context();
             var current = db.sql("""
                     select * from investigation where id=? and status='RUNNING' and owner_id=?
                         and lease_until>clock_timestamp() for update
                     """).params(context.id().value(),owner).query(InvestigationStore::read).optional()
                     .orElseThrow(ClaimConflict::new);
             if (!sameScope(current.context(),context)) throw new IllegalArgumentException("Context mismatch");
-            history.append(result);
+            append.run();
         });
     }
 

@@ -21,7 +21,7 @@ public interface Agent<I, O extends Record> {
 
     enum Status {
         SUCCESS, AI_DISABLED, MISCONFIGURED, BUSY, TIMEOUT, UNAVAILABLE,
-        INPUT_TOO_LARGE, OUTPUT_TOO_LARGE, INVALID_OUTPUT, INTERNAL_ERROR
+        INPUT_TOO_LARGE, OUTPUT_TOO_LARGE, INVALID_OUTPUT, INTERNAL_ERROR, CANCELLED, BUDGET_EXHAUSTED
     }
 
     record Result<O>(Status status, O value, String model, long elapsedMillis) {}

@@ -27,7 +27,7 @@ public interface InvestigationEngine {
     }
 
     /** The caller declares independence within a stage. Stage order expresses dependencies. */
-    record Stage(List<Step> steps) {
+    record Stage(List<Step> steps) implements Next {
         public Stage {
             steps = List.copyOf(steps);
             if (steps.isEmpty() || steps.size() > 64) throw new IllegalArgumentException("Invalid stage size");
@@ -41,6 +41,35 @@ public interface InvestigationEngine {
             new Plan(requestId,context,stages.stream().flatMap(stage -> stage.steps().stream()).toList());
         }
     }
+
+    sealed interface Next permits Stage, Stop, Checkpoint, Resume {}
+
+    /** Workers return typed decisions. Only the owner coordinator may append them. */
+    record Checkpoint(Investigations.Decision decision, Next next) implements Next {
+        public Checkpoint {
+            Objects.requireNonNull(decision);
+            Objects.requireNonNull(next);
+            if (next instanceof Checkpoint) throw new IllegalArgumentException("Nested checkpoint");
+        }
+    }
+
+    enum Resume implements Next { PLANNING }
+
+    record Stop(Execution.Failure failure) implements Next {
+        public Stop {
+            Objects.requireNonNull(failure);
+            if (failure == Execution.Failure.OWNER_LOST) throw new IllegalArgumentException("Reserved owner failure");
+        }
+    }
+
+    /** Invoked only by the current owner, before collection and after each committed stage. */
+    @FunctionalInterface
+    interface StagePlanner {
+        Next next(Investigation context, EvidenceSnapshot snapshot, List<Investigations.Recorded> history,
+                  Cancellation cancellation);
+    }
+
+    Investigations.Run execute(UUID requestId, Investigation context, StagePlanner planner, Cancellation cancellation);
 
     /** Admission failed before this caller created or claimed any durable work. */
     final class Busy extends java.util.concurrent.RejectedExecutionException {

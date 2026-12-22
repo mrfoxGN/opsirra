@@ -1,0 +1,14 @@
+services:
+  core:
+    volumes:
+      - type: bind
+        source: ../backend/target/opsirra-core-0.2.0.jar
+        target: /app.jar
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      OPSIRRA_REASONING_PROBE: "${OPSIRRA_REASONING_PROBE:-false}"
+      OPSIRRA_REASONING_PROBE_INCIDENT_ID: "${OPSIRRA_REASONING_PROBE_INCIDENT_ID:-}"
+      OPSIRRA_REASONING_PROBE_REQUEST_ID: "${OPSIRRA_REASONING_PROBE_REQUEST_ID:-}"
+      OPSIRRA_REASONING_PROBE_WINDOW_END: "${OPSIRRA_REASONING_PROBE_WINDOW_END:-}"

@@ -10,6 +10,7 @@ class ArchitectureTest {
         modules.getModuleByName("database").orElseThrow();
         modules.getModuleByName("investigation").orElseThrow();
         modules.getModuleByName("collectors").orElseThrow();
+        modules.getModuleByName("reasoning").orElseThrow();
         modules.verify();
     }
 }

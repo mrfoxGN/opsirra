@@ -6,6 +6,10 @@ import com.opsirra.database.DatabaseDiagnostics;
 import com.opsirra.database.DatabaseOperations;
 import com.opsirra.database.ProviderId;
 import com.opsirra.integration.Observability;
+import com.opsirra.reasoning.Orchestrator;
+import com.opsirra.reasoning.InvestigationReport;
+import com.opsirra.reasoning.Reasoning;
+import com.opsirra.reasoning.ReasoningService;
 import com.opsirra.registry.Mapping;
 import com.opsirra.registry.RegistryService;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -74,6 +78,7 @@ class InvestigationPersistenceTest {
                 .params(rule,service).update();
         db.sql("insert into incident values (?,?,?,'HIGH','OPEN',now(),'{}')").params(incident,rule,service).update();
         upgrades = migrate("6");
+        assertEquals(1,migrate("7"));
     }
 
     static int migrate(String version) {
@@ -120,6 +125,9 @@ class InvestigationPersistenceTest {
                 and not has_column_privilege('investigation','status','INSERT')
                 and not has_table_privilege('investigation_evidence','UPDATE')
                 and not has_table_privilege('investigation_execution','DELETE')
+                and not has_table_privilege('investigation_reasoning','UPDATE')
+                and not has_table_privilege('investigation_reasoning','DELETE')
+                and has_column_privilege('investigation_reasoning','decision','INSERT')
                 """).query(Boolean.class).single());
         var wrong = new Investigation(id,context.correlationId(),incident,service,"prod",
                 context.windowStart(),now,context.deadline());
@@ -236,6 +244,10 @@ class InvestigationPersistenceTest {
         owner.start(id);
         owner.renew(id);
         owner.record(result(1,"count"));
+        var entry = new InvestigationReport.Entry(InvestigationReport.Phase.ORCHESTRATION,"HTTP_5XX_RATE",
+                com.opsirra.ai.Agent.Status.SUCCESS,OrchestratorTest.choose(Reasoning.Action.LOGS),null,null,null);
+        owner.checkpoint(context,1,entry);
+        assertThrows(IllegalStateException.class,()->runs.checkpoint(context,2,entry));
         assertThrows(IllegalStateException.class,()->runs.renew(id));
         assertThrows(IllegalStateException.class,()->runs.recover(id));
         assertThrows(IllegalStateException.class,()->runs.finish(id,FAILED,Failure.BUSY));
@@ -244,7 +256,9 @@ class InvestigationPersistenceTest {
                         .param(id.value()).query(Boolean.class).single());
         assertThrows(IllegalStateException.class,()->owner.renew(id));
         assertThrows(IllegalStateException.class,()->owner.record(result(1,"count")));
+        assertThrows(IllegalStateException.class,()->owner.checkpoint(context,2,entry));
         assertEquals(INTERRUPTED,runs.recover(id).status());
+        assertEquals(List.of(entry),InvestigationReport.load(runs,id).decisions());
         assertEquals(Failure.OWNER_LOST,runs.get(id).failure());
         assertEquals(1,runs.history(id).size());
         assertThrows(IllegalStateException.class,()->runs.start(id));
@@ -620,6 +634,127 @@ class InvestigationPersistenceTest {
                     assertEquals(store.snapshot(id),reopened.snapshot(id));
                     return reopened;
                 }
+            }
+        }
+    }
+
+    private InvestigationReport workflow(WorkflowModel model, int calls, boolean logsDown) {
+        var fixture = new CollectorFixture(model.more || logsDown ? 0 : 2);
+        if (logsDown) doThrow(new IllegalStateException("sensitive")).when(fixture.hub)
+                .logs(fixture.logs,fixture.selection,context.windowStart(),now);
+        try (var spring = fixture.application()) {
+            var history = spring.getBean(ExecutionHistory.class);
+            var store = new InvestigationStore(db,tx,history,60);
+            try (var engine = new StagedEngine(store,spring.getBean(AgentRegistry.class),history,new AgentCapacity(2,3,4))) {
+                var orchestrator = new Orchestrator(engine,new ReasoningService(model,3,calls,120));
+                var event = OrchestratorTest.incident(context,"HTTP_5XX_RATE");
+                var outcome = orchestrator.investigate(request,context,event,OrchestratorTest.ALL,()->false);
+                int before = model.calls;
+                assertEquals(outcome,orchestrator.investigate(request,context,event,OrchestratorTest.ALL,()->false));
+                assertEquals(before,model.calls);
+                var reopened = new InvestigationStore(db,tx,history,60);
+                var report = InvestigationReport.load(reopened,id);
+                assertEquals(outcome,report.run());
+                assertNull(report.run().leaseUntil());
+                assertEquals(before,report.decisions().size());
+                assertEquals(report,InvestigationReport.load(store,id));
+                assertThrows(IllegalStateException.class,()->store.checkpoint(context,1,report.decisions().getFirst()));
+                assertThrows(DataAccessException.class,()->db.sql("""
+                        insert into investigation_reasoning(investigation_id,ordinal,owner_id,decision)
+                        values (?,1,?,'{}')
+                        """).params(id.value(),UUID.randomUUID()).update());
+                return report;
+            }
+        }
+    }
+
+    @Test void fourAgentsPreserveRankContradictionAndAdvisoryVerdict() {
+        var report = workflow(new WorkflowModel(),8,false);
+        assertTrue(report.validated());
+        assertEquals(4,report.decisions().size());
+        assertEquals(2,report.history().size());
+        var diagnosis = report.diagnosis().orElseThrow();
+        assertEquals(Reasoning.Cause.HTTP_ERRORS,diagnosis.ranked().getFirst().cause());
+        assertEquals(1,diagnosis.ranked().getFirst().against().size());
+        assertEquals(2,diagnosis.correlation().size());
+        assertTrue(report.confirmedFindings().stream().anyMatch(e -> e.key().equals("http_5xx_count")));
+        var item = report.approvedAdvice().orElseThrow().priorities().getFirst();
+        assertEquals(Reasoning.Check.RECHECK_ERROR_RATE,item.verification());
+        assertEquals(diagnosis.ranked().getFirst().support(),item.evidenceIds());
+        assertTrue(report.observations().stream().anyMatch(e -> item.evidenceIds().contains(e.id().toString())));
+    }
+
+    @Test void additionalRoundAndRevisionUseExactlyEightCalls() {
+        var model = new WorkflowModel();
+        model.more = model.reject = true;
+        var report = workflow(model,8,false);
+        assertTrue(report.validated());
+        assertEquals(8,model.calls);
+        assertEquals(Reasoning.Sufficiency.NEED_MORE,report.decisions().get(1).analysis().sufficiency());
+        assertEquals(Reasoning.Disposition.REJECT,report.decisions().get(5).review().verdict());
+        assertEquals(Reasoning.Recommendation.ESCALATE_TO_OPERATOR,
+                report.approvedAdvice().orElseThrow().priorities().getFirst().action());
+        assertEquals("DATABASE",model.inputs.get(2).at("/availableCollectors/0").asText());
+        assertEquals(2,report.history().size());
+        assertEquals(0,model.inputs.getLast().at("/remaining/callsAfterThis").asInt());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"outage,8,UNAVAILABLE,3","forged,8,INVALID_OUTPUT,2",
+            "advice,8,INVALID_OUTPUT,3","insufficient,8,UNAVAILABLE,2","reject,5,LIMIT,4",
+            "reject,8,INVALID_OUTPUT,6","limit,2,LIMIT,2","provider,8,UNAVAILABLE,4"})
+    void partialReportsNeverPublishDrafts(String mode,int limit,Failure failure,int calls) {
+        var model = new WorkflowModel();
+        model.outage = mode.equals("outage");
+        model.forged = mode.equals("forged");
+        model.badAdvice = mode.equals("advice");
+        model.insufficient = mode.equals("insufficient");
+        model.alwaysReject = mode.equals("reject");
+        var report = workflow(model,limit,mode.equals("provider"));
+        assertEquals(PARTIAL,report.run().status());
+        assertEquals(failure,report.run().failure());
+        assertEquals(calls,model.calls);
+        assertFalse(report.observations().isEmpty());
+        assertTrue(report.approvedAdvice().isEmpty());
+        assertFalse(report.validated());
+        assertFalse(report.toString().contains("sensitive"));
+    }
+
+    @Test void orchestratorReplansUnderOneClaimAndReplayDoesNotDispatch() {
+        var fixture = new CollectorFixture(2);
+        var model = new OrchestratorTest.Model();
+        model.answer = data -> switch (data.get("outcomes").size()) {
+            case 0 -> OrchestratorTest.choose(Reasoning.Action.METRICS,Reasoning.Action.LOGS);
+            case 2 -> OrchestratorTest.choose(Reasoning.Action.DATABASE);
+            default -> OrchestratorTest.finish(data);
+        };
+        try (var spring = fixture.application()) {
+            var history = spring.getBean(ExecutionHistory.class);
+            var store = new InvestigationStore(db,tx,history,60);
+            try (var engine = new StagedEngine(store,spring.getBean(AgentRegistry.class),history,new AgentCapacity(2,3,4))) {
+                var orchestrator = new Orchestrator(engine,new ReasoningService(model,3,8,120));
+                var event = OrchestratorTest.incident(context,"HTTP_5XX_RATE");
+                var outcome = orchestrator.execute(request,context,event,OrchestratorTest.ALL,()->false);
+                assertEquals(COMPLETED,outcome.status());
+                assertNull(outcome.leaseUntil());
+                assertEquals(outcome,orchestrator.execute(request,context,event,OrchestratorTest.ALL,()->false));
+                assertEquals(3,model.prompts.size());
+                var reopened = new InvestigationStore(db,tx,history,60);
+                assertEquals(outcome,reopened.get(id));
+                var records = reopened.history(id);
+                assertEquals(List.of("metrics","logs","database"),records.stream()
+                        .map(r -> r.attempt().capability().value()).toList());
+                var snapshot = reopened.snapshot(id);
+                assertEquals(12,snapshot.items().size());
+                assertEquals(fixture.target,snapshot.items().get(fixture.observation).provenance().sourceId());
+                for (var record : records) {
+                    assertEquals(id,record.attempt().investigationId());
+                    for (var item : record.evidence()) {
+                        assertEquals(record.attempt(),item.provenance().producer());
+                        assertEquals(item,snapshot.items().get(item.id()));
+                    }
+                }
+                assertTrue(model.prompts.getLast().toString().contains(fixture.observation.toString()));
             }
         }
     }
