@@ -64,7 +64,7 @@ class ExecutionTest {
 
     @Test void socketPolicyAndOptInProbe() {
         var runner = new ApplicationContextRunner().withUserConfiguration(AiConfiguration.class)
-                .withPropertyValues("opsirra.ai.transport=unix", "opsirra.ai.model=qwen2.5:0.5b");
+                .withPropertyValues("opsirra.ai.transport=unix", "opsirra.ai.model=qwen2.5:7b");
         runner.withPropertyValues("opsirra.ai.probe=true").run(c -> {
             assertFalse(c.containsBean("startupProbe"));
             assertEquals(AI_DISABLED, new FoundationProbe(c.getBean(Execution.class)).run().status());
@@ -75,7 +75,7 @@ class ExecutionTest {
             assertTrue(c.getBean(AiConfiguration.Settings.class).valid());
         });
         enabled.withPropertyValues("opsirra.ai.probe=true").run(c -> assertTrue(c.containsBean("startupProbe")));
-        for (String invalid : List.of("url=http://127.0.0.1:8888", "model=other:1", "transport=auto")) {
+        for (String invalid : List.of("url=http://127.0.0.1:8888", "model=other:1", "model=qwen2.5:0.5b", "model=qwen2.5:3b", "url=http://localhost:11434", "transport=auto")) {
             enabled.withPropertyValues("opsirra.ai." + invalid).run(c ->
                     assertEquals(MISCONFIGURED, new FoundationProbe(c.getBean(Execution.class)).run().status()));
         }

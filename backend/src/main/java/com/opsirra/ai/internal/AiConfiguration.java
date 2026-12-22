@@ -28,7 +28,7 @@ class AiConfiguration {
                     inputChars > 8192 || outputChars < 1 || outputChars > 8192 ||
                     concurrency < 1 || concurrency > 4 || retries != 0) return false;
             if ("unix".equals(transport))
-                return "http://127.0.0.1:11434".equals(url) && "qwen2.5:0.5b".equals(model);
+                return "http://127.0.0.1:11434".equals(url) && "qwen2.5:7b".equals(model);
             if (!"http".equals(transport)) return false;
             try {
                 URI uri = URI.create(url);

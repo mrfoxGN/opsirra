@@ -16,3 +16,5 @@ docker-compose.override.*
 compose.override.*
 __pycache__/
 !.env.example
+
+/releases/

@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 path = Path(os.environ["PROBE_SOCKET"])
-model = "qwen2.5:0.5b"
+model = "qwen2.5:7b"
 answer = {"signalType": "HEALTHY", "summary": "OK", "evidenceIds": ["demo"]}
 request_limit = 32768
 

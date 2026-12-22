@@ -7,7 +7,7 @@ import java.util.*;
 
 final class SocketProbe {
     public static void main(String[] args) throws Exception {
-        var s = new AiConfiguration.Settings(true, "ollama", "qwen2.5:0.5b",
+        var s = new AiConfiguration.Settings(true, "ollama", "qwen2.5:7b",
                 "http://127.0.0.1:11434", 1000, 30000, 4096, 2048, 1, 0, "unix");
         String path = System.getenv("PROBE_SOCKET");
         try (var service = path == null ? new AiConfiguration().execution(s)

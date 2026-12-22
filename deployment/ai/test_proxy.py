@@ -84,7 +84,7 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests)
 
     async def test_policy(self):
-        for fields in [dict(model="other:1"), dict(stream=True), dict(tools=[{}]),
+        for fields in [dict(model="qwen2.5:0.5b"), dict(model="qwen2.5:3b"), dict(model="other:1"), dict(stream=True), dict(tools=[{}]),
                        dict(format={}), dict(options={}), dict(messages=[]),
                        dict(url="http://elsewhere"), dict(keep_alive=-1)]:
             self.assertEqual(await self.post(json.dumps(sample() | fields)), 400)

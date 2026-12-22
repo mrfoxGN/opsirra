@@ -24,7 +24,7 @@ From the repository root, after authorizing local inference, choose exactly one 
 bash backend/benchmark-reasoning.sh qwen2.5:3b
 ```
 
-Use `qwen2.5:0.5b` for the production-model baseline or `qwen2.5:7b` for the larger E.7 candidate. The 3B model is an evaluation candidate only and requires license review before commercial adoption. The script checks the local inventory, uses an isolated offline Maven build and calls the existing test-mode loopback client. It sends only synthetic scenarios and uses the workflow prompts, schemas and validators. It never pulls a model or changes the production Unix proxy allowlist. Running the benchmark may consume GPU resources. Run it outside active investigations.
+Use `qwen2.5:0.5b` for the historical baseline or `qwen2.5:7b` for the E.11 Unix candidate. The 3B model is an evaluation candidate only and requires license review before commercial adoption. The script checks the local inventory, uses an isolated offline Maven build and calls the existing test-mode loopback client. It sends only synthetic scenarios and uses the workflow prompts, schemas and validators. It never pulls a model or changes the production Unix proxy allowlist. Running the benchmark may consume GPU resources. Run it outside active investigations.
 
 ### E.10 scoring and acceptance
 
@@ -100,9 +100,21 @@ proxy="$PWD/deployment/ai"
 PYTHONPATH=/opt/opsirra-ai python3 -B -m unittest discover -s deployment/ai -v
 ```
 
+## E.11.2–E.11.3 staged Unix inference
+
+The uncommitted candidate is based on c00024f. Preserve the ignored `releases/e11.3-c00024f/` directory on the host. It holds the packaged Core, proxy, AI Compose fragment, readiness check, checksum manifest and a matching `rollback/` set captured from the previous 0.5B deployment. Both archives contain identical V1–V7 migrations. The deployed Maven target is untouched. Never use it to rebuild a running service.
+
+Run `bash deployment/ai/release.sh check` from the repository root for offline validation of both bundles. It verifies the pinned manifest and resolved Compose configuration without restarting services. The release uses the existing socket, service account, peer UID check, local dependencies, image and loopback-only Ollama process. Never open an Ollama port to the container or use the initial host installer for an upgrade.
+
+**After separate deployment approval**, confirm a maintenance window, verified backup, no active investigations, the original container image and a healthy existing V7 database. Run `bash deployment/ai/release.sh deploy`. It checks the socket and database version, verifies the installed 7B digest, preloads the model outside the investigation budget and switches the proxy and Core together. No probes are enabled. Check Core health and the proxy socket. A healthy Core alone does not establish inference quality.
+
+**Rollback** if startup, authorization or schema checks fail. Keep investigations stopped and run `bash deployment/ai/release.sh rollback` with the same V7 database available. It restores the captured proxy and read-only 0.5B Core mount, with probes disabled. Check service health and confirm the effective model and mount. Keep using the matching release fragment and JAR for future recreations. Do not mix the old proxy with the new JAR or restore database volumes. If rollback is blocked, leave Core stopped until the matching pair is verified.
+
+**Before each separately authorized live run**, use `python3 -IB releases/e11.3-c00024f/readiness.py`. A cold, expiring or mismatched runner blocks the procedure. Run `timeout 195 python3 -IB releases/e11.3-c00024f/readiness.py --warm` on the host and require success before creating a request. This loads only the pinned local model with a 4096-token context and requests 30 minutes of residency. Recheck after idle periods or other GPU workloads. This is a point-in-time operator check. It does not extend the 29-second proxy, 30-second inference or 120-second reasoning deadlines.
+
 ## Manual live exercise after separate approval
 
-Use a maintenance window, a verified backup and the existing lab configuration. The following commands are for an operator on the Docker host, from the repository root in one Bash session. They change the installed proxy and Core only in the deployment step. V7 must already be applied. The exercise writes an investigation. Do not run on a host without permission for those changes.
+Use a maintenance window, a verified backup and the existing lab configuration. The following commands are for an operator on the Docker host, from the repository root in one Bash session. They assume the approved E.11 deployment is already healthy and recreate Core to toggle the probe. V7 must already be applied. The exercise writes an investigation. Do not run on a host without permission for those changes.
 
 ### Preflight, read only
 
@@ -111,15 +123,18 @@ Use the same source revision as the targeted regression. Confirm at least 7 GB f
 ```bash
 set -euo pipefail
 test "$(df --output=avail -B1 / | tail -1)" -ge 8000000000
-test -r backend/target/opsirra-core-0.2.0.jar
-ollama list | grep -F 'qwen2.5:0.5b'
+bash deployment/ai/release.sh check
+release="$PWD/releases/e11.3-c00024f"
+export OPSIRRA_CORE_JAR="$release/core.jar"
+cmp "$release/proxy.py" /opt/opsirra-ai/proxy.py
+python3 -IB "$release/readiness.py"
 systemctl is-active opsirra-ai-proxy.socket
 stat -c '%U:%G %a %n' /run/opsirra-ai/ollama.sock
 export OPSIRRA_AI_GID="$(getent group opsirra-ai | cut -d: -f3)"
 export OPSIRRA_AI_ENABLED=true OPSIRRA_AI_PROBE=false OPSIRRA_INVESTIGATION_PROBE=false
 export OPSIRRA_DATABASE_PROBE=false OPSIRRA_REASONING_PROBE=false
 export OPSIRRA_DATABASE_ENABLED=false
-base=(docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f deployment/docker-compose.ai.yml -f deployment/docker-compose.database.yml -f deployment/docker-compose.investigation.yml -f deployment/docker-compose.collectors.yml)
+base=(docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f "$release/ai.yml" -f deployment/docker-compose.database.yml -f deployment/docker-compose.investigation.yml -f deployment/docker-compose.collectors.yml)
 phase=("${base[@]}" -f deployment/docker-compose.reasoning.yml)
 "${phase[@]}" config --quiet
 lab_sql() { "${base[@]}" exec -T db psql -X -v ON_ERROR_STOP=1 -U opsirra -d opsirra "$@"; }
@@ -140,39 +155,12 @@ export OPSIRRA_REASONING_PROBE_INCIDENT_ID
 
 The previous temporary database bindings are disabled. For a database-inclusive exercise, use only pre-approved, enabled lab bindings with valid TLS, running diagnostic targets and the existing secured profiles. Set `export OPSIRRA_DATABASE_ENABLED=true` only when those prerequisites hold. Otherwise leave it false and record the coverage gap. A dynamic run cannot guarantee selection of every collector. Choose other suitable approved incidents to demonstrate different decisions. Do not force a collection sequence.
 
-### Deploy and exercise
+### Exercise after approval
 
-The last override mounts the tested JAR read-only over the existing Java 21 image's /app.jar. No image build or pull is needed. The proxy update keeps the installed Python dependencies and systemd units. Record the backup path. Do not use the initial host installer for an upgrade.
+Run the readiness check again immediately before enabling the probe. Stop on failure.
 
 ```bash
-# Stage a separate artifact. Keep this directory and override for subsequent starts.
-stage=$(mktemp -d "$HOME/opsirra-e6.XXXXXXXX")
-cp -R backend/{.mvn,mvnw,pom.xml,src} "$stage/"
-(cd "$stage" && ./mvnw -o -DskipTests package)
-candidate="$stage/target/opsirra-core-0.2.0.jar"
-test -s "$candidate"
-cat > "$stage/candidate.yml" <<EOF
-services:
-  core:
-    volumes:
-      - type: bind
-        source: "$candidate"
-        target: /app.jar
-        read_only: true
-        bind:
-          create_host_path: false
-EOF
-phase+=(-f "$stage/candidate.yml")
-"${phase[@]}" config --format json | python3 -c 'import json,sys
-mounts=json.load(sys.stdin)["services"]["core"]["volumes"]
-assert [v["source"] for v in mounts if v["target"]=="/app.jar" and v.get("read_only")]==[sys.argv[1]]' "$candidate"
-backup="/opt/opsirra-ai/proxy.py.before-e6-$(date -u +%Y%m%dT%H%M%SZ)"
-echo "$backup"
-sudo cp -p /opt/opsirra-ai/proxy.py "$backup"
-sudo install -o root -g root -m 0644 deployment/ai/proxy.py /opt/opsirra-ai/proxy.py.next
-sudo mv /opt/opsirra-ai/proxy.py.next /opt/opsirra-ai/proxy.py
-sudo systemctl try-restart opsirra-ai-proxy.service
-systemctl is-active opsirra-ai-proxy.socket
+python3 -IB "$release/readiness.py"
 export OPSIRRA_REASONING_PROBE_REQUEST_ID="$(cat /proc/sys/kernel/random/uuid)"
 export OPSIRRA_REASONING_PROBE_WINDOW_END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 export OPSIRRA_REASONING_PROBE=true
@@ -208,4 +196,4 @@ unset OPSIRRA_REASONING_PROBE_REQUEST_ID OPSIRRA_REASONING_PROBE_WINDOW_END OPSI
 curl -fsS --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/actuator/health
 ```
 
-Disable the probe even after a failed exercise. Keep the final Compose override on subsequent Core starts. If the proxy must be rolled back, first disable reasoning, then use `sudo install -o root -g root -m 0644 "$backup" /opt/opsirra-ai/proxy.py` and `sudo systemctl try-restart opsirra-ai-proxy.service`. The older proxy cannot authorize the new schemas. Do not drop V7 data or remove volumes.
+Disable the probe even after a failed exercise. Use the paired rollback procedure above if needed.

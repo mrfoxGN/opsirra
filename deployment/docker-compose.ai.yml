@@ -7,7 +7,7 @@ services:
       OPSIRRA_AI_PROBE: "${OPSIRRA_AI_PROBE:-false}"
       OPSIRRA_AI_TRANSPORT: unix
       OPSIRRA_AI_PROVIDER: ollama
-      OPSIRRA_AI_MODEL: qwen2.5:0.5b
+      OPSIRRA_AI_MODEL: qwen2.5:7b
     volumes:
       - type: bind
         source: /run/opsirra-ai

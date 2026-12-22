@@ -12,7 +12,7 @@ from uuid import UUID
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 UPSTREAM = "http://127.0.0.1:11434/api/chat"
-MODEL = "qwen2.5:0.5b"
+MODEL = "qwen2.5:7b"
 SOCKET = "/run/opsirra-ai/ollama.sock"
 CORE_UID = 10001
 MAX_REQUEST = 32768
