@@ -58,8 +58,8 @@ public record InvestigationReport(Investigations.Run run, List<Investigations.Re
     public List<Evidence> confirmedFindings() {
         return observations().stream().filter(e -> e.value() instanceof Evidence.Measurement m && switch (e.key()) {
             case "availability_ratio" -> m.amount().compareTo(java.math.BigDecimal.ONE) < 0;
-            case "http_5xx_count", "postgresql.locks.waiting_requests", "mysql.innodb_row_lock_current_waits",
-                 "transactions.over_30s" -> m.amount().signum() > 0;
+            case "http_5xx_count", "observed_http_5xx_count", "postgresql.locks.waiting_requests",
+                 "mysql.innodb_row_lock_current_waits", "transactions.over_30s" -> m.amount().signum() > 0;
             default -> false;
         }).toList();
     }

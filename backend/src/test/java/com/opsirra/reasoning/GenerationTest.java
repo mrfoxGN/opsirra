@@ -398,4 +398,70 @@ class GenerationTest {
                 Issue.MISSING_VERIFICATION),Set.copyOf(review.issues()));
         check(Review.class,new Review(Disposition.ACCEPT,List.of(),List.of(id)),INVALID_OUTPUT);
     }
+
+    @Test void observedPartialHttpCountsSupportDiagnosisWithoutInventingARate() throws Exception {
+        var observed = observedHttp("14","37");
+        var schema = check(Analysis.class,new Analysis(Sufficiency.SUFFICIENT,List.of(
+                new Candidate(Cause.HTTP_ERRORS,Confidence.MEDIUM,List.of(observed),List.of())),
+                List.of(),List.of(),List.of()),SUCCESS);
+        assertEquals(List.of(observed),JSON.convertValue(
+                schema.at("/$defs/candidate/anyOf/0/properties/support/items/enum"),List.class));
+        for (var item : JSON.readTree(model.input).get("evidence")) {
+            if (item.get("id").asText().equals(observed)) {
+                assertEquals("observed_http_5xx_count",item.get("key").asText());
+                assertEquals("HTTP_ERRORS",item.at("/supporting/0").asText());
+                assertEquals(37,item.get("sampleSize").asInt());
+                assertFalse(item.has("opposing"));
+            }
+            assertNotEquals("error_ratio",item.path("key").asText());
+        }
+        sample.diagnosed(Cause.HTTP_ERRORS,observed);
+        sample.advice = new Advice(List.of(Scenario.suggestion(Cause.HTTP_ERRORS,Recommendation.REVIEW_ERROR_RATE,observed)));
+        check(Review.class,new Review(Disposition.ACCEPT,List.of(),List.of(observed)),SUCCESS);
+        var report = new InvestigationReport(null,sample.history,List.of());
+        assertEquals(List.of("observed_http_5xx_count"),
+                report.confirmedFindings().stream().map(Evidence::key).toList());
+    }
+
+    @Test void zeroObservedHttpCountsRemainNeutralAndEmptyObservedSamplesStayNeutral() throws Exception {
+        var zero = observedHttp("0","37");
+        var schema = check(Analysis.class,new Analysis(Sufficiency.INSUFFICIENT,List.of(),List.of(),
+                List.of(Gap.ERROR_RATE),List.of()),SUCCESS);
+        assertFalse(schema.toString().contains("HTTP_ERRORS"));
+        for (var item : JSON.readTree(model.input).get("evidence")) {
+            if (item.get("id").asText().equals(zero)) {
+                assertEquals("observed_http_5xx_count",item.get("key").asText());
+                assertFalse(item.has("supporting"));
+                assertFalse(item.has("opposing"));
+            }
+        }
+        check(Analysis.class,new Analysis(Sufficiency.SUFFICIENT,List.of(
+                new Candidate(Cause.HTTP_ERRORS,Confidence.LOW,List.of(zero),List.of())),
+                List.of(),List.of(),List.of()),INVALID_OUTPUT);
+        sample.history.clear();
+        var empty = observedHttp("4","0");
+        check(Analysis.class,new Analysis(Sufficiency.SUFFICIENT,List.of(
+                new Candidate(Cause.HTTP_ERRORS,Confidence.LOW,List.of(empty),List.of())),
+                List.of(),List.of(),List.of()),INVALID_OUTPUT);
+        sample.history.clear();
+        var complete = sample.add(METRICS,"http_5xx_count","0","count");
+        check(Analysis.class,new Analysis(Sufficiency.INSUFFICIENT,List.of(),List.of(),
+                List.of(Gap.ERROR_RATE),List.of()),SUCCESS);
+        boolean opposed = false;
+        for (var item : JSON.readTree(model.input).get("evidence"))
+            if (item.get("id").asText().equals(complete))
+                opposed = item.has("opposing") && item.at("/opposing/0").asText().equals("HTTP_ERRORS");
+        assertTrue(opposed);
+    }
+
+    private String observedHttp(String errors, String requests) {
+        var id = sample.add(METRICS,"observed_http_5xx_count",errors,"count");
+        var row = sample.history.getLast();
+        var item = row.evidence().getFirst();
+        var size = new Evidence(UUID.randomUUID(),item.provenance(),"observed_request_count",
+                new Evidence.Measurement(new java.math.BigDecimal(requests),"count"));
+        sample.history.set(sample.history.size()-1,new Recorded(row.attempt(),row.status(),row.failure(),
+                row.elapsed(),row.recordedAt(),List.of(item,size)));
+        return id;
+    }
 }

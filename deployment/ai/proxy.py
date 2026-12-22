@@ -191,6 +191,8 @@ def _relation(cause, row):
         if ratio and key in ("connections.utilization", "mysql.utilization"):
             return "supporting" if value >= Decimal("0.8") else "opposing"
         return None
+    if cause == "HTTP_ERRORS" and count and key == "observed_http_5xx_count":
+        return "supporting" if value > 0 else None
     keys = {
         "HTTP_ERRORS": ("http_5xx_count", "error_indicators"),
         "DATABASE_UNAVAILABLE": ("timeout_indicators", "connection_indicators"),

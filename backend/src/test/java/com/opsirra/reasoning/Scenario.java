@@ -63,7 +63,8 @@ final class Scenario {
                 case "transactions.over_30s" -> "postgresql.LONG_RUNNING_TRANSACTIONS.DATABASE.pg.transactions.r1";
                 default -> "mysql.SLOW_OPERATIONS.INSTANCE.mysql.global_status.r1";
             };
-            case METRICS -> Set.of("error_ratio","http_5xx_count").contains(key) ? "HTTP" : "UP";
+            case METRICS -> Set.of("error_ratio","http_5xx_count","observed_request_count","observed_http_5xx_count")
+                    .contains(key) ? "HTTP" : "UP";
             case LOGS -> "logs";
         };
         var origin = new Evidence.Provenance(attempt,nextId(),op,scope.windowEnd(),now);

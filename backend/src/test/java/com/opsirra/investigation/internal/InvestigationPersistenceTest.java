@@ -560,6 +560,7 @@ class InvestigationPersistenceTest {
                 return List.of(new Observability.Entry(now.minusSeconds(2),"WARN private message",logs,selection));
             });
             var bound = new DatabaseCatalog.Target(target,"shop","lab",provider,true,2);
+            when(catalog.eligible(service,bound.environment())).thenReturn(true);
             when(catalog.forService(service)).thenReturn(List.of(new DatabaseCatalog.Binding(bound,
                     DatabaseCatalog.Relationship.PRIMARY_STORE,true)));
             when(diagnostics.providers()).thenReturn(List.of(new DatabaseDiagnostics.Descriptor(provider,
@@ -920,6 +921,38 @@ class InvestigationPersistenceTest {
                 records.stream().map(Investigations.Recorded::failure).toList());
         assertEquals(2,reopened.snapshot(id).items().size());
         verify(fixture.diagnostics,never()).diagnose(any());
+    }
+
+    @Test void observedPartialHttpCountsRemainDurableConfirmedFindings() {
+        var fixture = new CollectorFixture(0);
+        var samples = new ArrayList<Observability.Sample>();
+        for (int i = 0; i < 12; i++) {
+            for (String status : i < 4 ? List.of("200") : List.of("500","200")) {
+                var point = fixture.sample("http_server_requests_seconds_count",60 - 5*i,status.equals("200") ? i : 20+i,
+                        "one",status);
+                samples.add(point);
+            }
+        }
+        when(fixture.hub.raw(fixture.metrics,fixture.selection,Observability.Signal.UP,60,now))
+                .thenReturn(List.of(fixture.sample("up",1,1)));
+        when(fixture.hub.raw(fixture.metrics,fixture.selection,Observability.Signal.HTTP,60,now)).thenReturn(samples);
+        try (var spring = fixture.application()) {
+            var history = spring.getBean(ExecutionHistory.class);
+            var store = new InvestigationStore(db,tx,history,60);
+            try (var engine = new StagedEngine(store,spring.getBean(AgentRegistry.class),history,new AgentCapacity(2,3,4))) {
+                var outcome = engine.execute(new StagedPlan(request,context,List.of(new Stage(List.of(
+                        new Step(Role.COLLECTOR,new Capability("metrics"),new Budget(context.deadline(),6)))))),()->false);
+                assertEquals(COMPLETED,outcome.status());
+                var report = InvestigationReport.load(new InvestigationStore(db,tx,history,60),id);
+                var findings = report.confirmedFindings();
+                assertEquals(List.of("observed_http_5xx_count"),findings.stream().map(Evidence::key).toList());
+                assertTrue(findings.getFirst().value() instanceof Evidence.Measurement m && m.amount().signum() > 0);
+                assertTrue(report.observations().stream().noneMatch(e -> e.key().equals("error_ratio")
+                        || e.key().equals("http_5xx_count") || e.key().equals("request_count")));
+                assertTrue(report.approvedAdvice().isEmpty());
+                assertFalse(report.validated());
+            }
+        }
     }
 
     @Test void partialInvestigationEndToEnd() {

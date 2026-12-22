@@ -16,6 +16,7 @@ enum EvidenceRelation {
         String key = switch (item.key()) {
             case "error_indicators", "connection_indicators", "timeout_indicators" -> "sampled_logs";
             case "http_5xx_count", "error_ratio" -> "request_count";
+            case "observed_http_5xx_count" -> "observed_request_count";
             case "available_targets", "availability_ratio" -> "target_count";
             default -> null;
         };
@@ -42,8 +43,12 @@ enum EvidenceRelation {
                 // A positive target count alone cannot establish full availability.
                 yield count && key.equals("available_targets") && !positive ? SUPPORTING : NEUTRAL;
             }
-            case HTTP_ERRORS -> (ratio && key.equals("error_ratio") ||
-                    count && Set.of("http_5xx_count","error_indicators").contains(key)) ? direction(positive) : NEUTRAL;
+            case HTTP_ERRORS -> {
+                // Observed partial counts can support errors. Zero observed counts cannot oppose them.
+                if (count && key.equals("observed_http_5xx_count")) yield positive ? SUPPORTING : NEUTRAL;
+                yield (ratio && key.equals("error_ratio") ||
+                        count && Set.of("http_5xx_count","error_indicators").contains(key)) ? direction(positive) : NEUTRAL;
+            }
             case DATABASE_UNAVAILABLE -> count && Set.of("timeout_indicators","connection_indicators").contains(key)
                     ? direction(positive) : NEUTRAL;
             case CONNECTION_PRESSURE -> ratio && Set.of("connections.utilization","mysql.utilization").contains(key)

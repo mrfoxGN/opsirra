@@ -340,6 +340,31 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 validate(schema)
 
+    def test_observed_partial_http_counts_support_errors_without_opposing_zero(self):
+        observed = dict(id="00000000-aaaa-bbbb-cccc-ffffffffffff", source="metrics",
+                        key="observed_http_5xx_count", unit="count", value=14, sampleSize=37)
+        zero = dict(id="00000001-aaaa-bbbb-cccc-ffffffffffff", source="metrics",
+                    key="observed_http_5xx_count", unit="count", value=0, sampleSize=37)
+        complete = dict(id="00000002-aaaa-bbbb-cccc-ffffffffffff", source="metrics",
+                        key="http_5xx_count", unit="count", value=0, sampleSize=10)
+        context = dict(phase="Analysis", availableCollectors=[], outcomes=[], evidence=[observed],
+                       remaining=dict(rounds=1, callsAfterThis=3))
+        profile = proxy._profile(context)
+        support = profile["$defs"]["candidate"]["anyOf"][0]["properties"]["support"]["items"]["enum"]
+        self.assertEqual([observed["id"]], support)
+        self.assertEqual("supporting", proxy._relation("HTTP_ERRORS", observed))
+        self.assertIsNone(proxy._relation("HTTP_ERRORS", zero))
+        self.assertEqual("opposing", proxy._relation("HTTP_ERRORS", complete))
+        observed["supporting"] = ["HTTP_ERRORS"]
+        payload = sample() | {"format": profile, "messages": [
+            dict(role="system", content="Classify"),
+            dict(role="user", content=json.dumps(context))]}
+        self.assertEqual(profile, proxy.validate(json.dumps(payload).encode())["format"])
+        zero["supporting"] = ["HTTP_ERRORS"]
+        context["evidence"] = [zero]
+        with self.assertRaises(ValueError):
+            proxy._profile(context)
+
     def test_profile_bounds_and_uuid_policy(self):
         uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         context = dict(phase="Analysis", availableCollectors=[], outcomes=[], evidence=[dict(id=uid)],
