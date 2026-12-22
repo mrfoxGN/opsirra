@@ -2,7 +2,7 @@ services:
   core:
     volumes:
       - type: bind
-        source: "${OPSIRRA_CORE_JAR:-../releases/e11.3-c00024f/core.jar}"
+        source: "${OPSIRRA_CORE_JAR:?set the selected release core.jar}"
         target: /app.jar
         read_only: true
         bind:

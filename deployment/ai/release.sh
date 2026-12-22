@@ -2,16 +2,37 @@
 # Host operator only. "check" is offline and never calls a mutating command.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-[[ $# == 1 && $1 =~ ^(check|deploy|rollback)$ ]] || {
-  echo "Usage: bash deployment/ai/release.sh check|deploy|rollback" >&2
+[[ $# == 2 && $1 =~ ^(check|deploy|rollback)$ && $2 =~ ^[A-Za-z0-9._-]+$ ]] || {
+  echo "Usage: bash deployment/ai/release.sh check|deploy|rollback RELEASE" >&2
   exit 2
 }
-release="$PWD/releases/e11.3-c00024f"
+action=$1
+name=$2
+release="$PWD/releases/$name"
+[[ -d $release && -f $release/SHA256SUMS && -d $release/rollback ]] || {
+  echo "Unknown release bundle: $name" >&2
+  exit 2
+}
+# Pin each preserved bundle by the digest of its checksum manifest.
+case $name in
+  e11.3-c00024f) manifest=43d4b9eb014d1da149c3ad679a9cc39e2b5eabe9f763d96308e28f9a30e5f961 ;;
+  e11.5-419c449) manifest=dadc7f0a3544a2d55295e32c8ec7b02ff3503a2a111da7127ff7d6b21e438088 ;;
+  *) echo "Unpinned release bundle: $name" >&2; exit 2 ;;
+esac
 (
   cd "$release"
-  echo "43d4b9eb014d1da149c3ad679a9cc39e2b5eabe9f763d96308e28f9a30e5f961  SHA256SUMS" | sha256sum -c -
+  echo "$manifest  SHA256SUMS" | sha256sum -c -
   sha256sum --strict -c SHA256SUMS
 )
+bundle_model() {
+  awk '/OPSIRRA_AI_MODEL:/ { print $2; exit }' "$1/ai.yml"
+}
+candidate_model=$(bundle_model "$release")
+rollback_model=$(bundle_model "$release/rollback")
+[[ $candidate_model == qwen2.5:7b && $rollback_model == qwen2.5:7b ]] || {
+  echo "Release and rollback must both use qwen2.5:7b" >&2
+  exit 2
+}
 OPSIRRA_AI_GID=$(getent group opsirra-ai | cut -d: -f3)
 [[ $OPSIRRA_AI_GID =~ ^[0-9]+$ ]]
 export OPSIRRA_AI_GID OPSIRRA_AI_ENABLED=true OPSIRRA_AI_PROBE=false
@@ -39,15 +60,15 @@ if (env["OPSIRRA_AI_MODEL"] != sys.argv[1] or env["OPSIRRA_AI_TRANSPORT"] != "un
     sys.exit("Unexpected inference configuration")
 print("Verified read-only mounts, disabled probes and Unix transport for", sys.argv[1])' "$2"
 }
-configure_core "$release/rollback" qwen2.5:0.5b
-configure_core "$release" qwen2.5:7b
-if [[ $1 == check ]]; then exit 0; fi
+configure_core "$release/rollback" "$rollback_model"
+configure_core "$release" "$candidate_model"
+if [[ $action == check ]]; then exit 0; fi
 
 # Run only in an approved maintenance window with a verified backup and no active runs.
 bundle="$release"
-if [[ $1 == rollback ]]; then
+if [[ $action == rollback ]]; then
   bundle="$release/rollback"
-  configure_core "$bundle" qwen2.5:0.5b
+  configure_core "$bundle" "$rollback_model"
 fi
 proxy=/opt/opsirra-ai/proxy.py
 unit=opsirra-ai-proxy
@@ -57,11 +78,28 @@ systemctl is-active --quiet "$unit.socket"
 # Never start the database or upgrade an earlier schema.
 "${compose[@]}" exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U opsirra -d opsirra -c \
   "BEGIN READ ONLY; SELECT string_agg(version, ',' ORDER BY installed_rank) FROM flyway_schema_history WHERE success AND version IS NOT NULL; COMMIT;" | grep -qx '1,2,3,4,5,6,7'
-if [[ $1 == deploy ]]; then
-  cmp "$release/rollback/proxy.py" "$proxy"
+cid=$("${compose[@]}" ps -q core)
+[[ -n $cid ]]
+live_jar=$(docker inspect "$cid" --format '{{range .Mounts}}{{if eq .Destination "/app.jar"}}{{.Source}}{{end}}{{end}}')
+[[ -f $live_jar && -f $proxy ]]
+live_jar_sum=$(sha256sum "$live_jar" | awk '{print $1}')
+live_proxy_sum=$(sha256sum "$proxy" | awk '{print $1}')
+rollback_jar_sum=$(sha256sum "$release/rollback/core.jar" | awk '{print $1}')
+rollback_proxy_sum=$(sha256sum "$release/rollback/proxy.py" | awk '{print $1}')
+candidate_jar_sum=$(sha256sum "$release/core.jar" | awk '{print $1}')
+candidate_proxy_sum=$(sha256sum "$release/proxy.py" | awk '{print $1}')
+if [[ $action == deploy ]]; then
+  [[ $live_jar_sum == "$rollback_jar_sum" && $live_proxy_sum == "$rollback_proxy_sum" ]] || {
+    echo "Deploy requires the currently mounted 7B JAR and installed proxy to match rollback" >&2
+    exit 2
+  }
   timeout 195 python3 -IB "$release/readiness.py" --warm
 else
-  cmp -s "$release/proxy.py" "$proxy" || cmp "$release/rollback/proxy.py" "$proxy"
+  [[ ( $live_jar_sum == "$candidate_jar_sum" && $live_proxy_sum == "$candidate_proxy_sum" )
+     || ( $live_jar_sum == "$rollback_jar_sum" && $live_proxy_sum == "$rollback_proxy_sum" ) ]] || {
+    echo "Rollback requires the live 7B pair to match the candidate or its rollback" >&2
+    exit 2
+  }
 fi
 sudo install -o root -g root -m 0644 "$bundle/proxy.py" "$proxy.next"
 cmp "$bundle/proxy.py" "$proxy.next"
@@ -70,4 +108,4 @@ sudo mv -T "$proxy.next" "$proxy"
 sudo systemctl try-restart "$unit.service"
 systemctl is-active --quiet "$unit.socket"
 "${compose[@]}" up -d --no-build --pull never --no-deps --force-recreate core
-curl -q --noproxy '*' -fsS --max-time 3 --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/actuator/health
+curl -q --noproxy '*' -fsS --max-time 3 --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors http://127.0.0.1:8080/actuator/health
